@@ -1,5 +1,5 @@
 import { useState, useRef, useEffect } from 'react';
-import { Play, X, Film, DownloadCloud, Volume2, VolumeX, Maximize, Pause, FastForward, Rewind, Tv, Trash2, Sparkles } from 'lucide-react';
+import { Play, X, Film, DownloadCloud, Volume2, VolumeX, Maximize, Pause, FastForward, Rewind, Tv, Trash2, Sparkles, Info } from 'lucide-react';
 import './index.css';
 
 const API_BASE = `http://${window.location.hostname}:5000/api`;
@@ -23,6 +23,58 @@ export default function App() {
   const [dlInfo, setDlInfo] = useState(null);
   const [fetchingInfo, setFetchingInfo] = useState(false);
   const [activeDownloads, setActiveDownloads] = useState([]);
+
+  // Mouse spotlight
+  const [mousePos, setMousePos] = useState({ x: 50, y: 50 });
+
+  // Sounds (Synthesized to avoid needing files)
+  const playHoverSound = () => {
+    try {
+      const AudioContext = window.AudioContext || window.webkitAudioContext;
+      if (!AudioContext) return;
+      const ctx = new AudioContext();
+      const osc = ctx.createOscillator();
+      const gain = ctx.createGain();
+      osc.type = 'sine';
+      osc.frequency.setValueAtTime(800, ctx.currentTime);
+      osc.frequency.exponentialRampToValueAtTime(300, ctx.currentTime + 0.1);
+      gain.gain.setValueAtTime(0.02, ctx.currentTime);
+      gain.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + 0.1);
+      osc.connect(gain);
+      gain.connect(ctx.destination);
+      osc.start();
+      osc.stop(ctx.currentTime + 0.1);
+    } catch (e) {}
+  };
+
+  const playClickSound = () => {
+    try {
+      const AudioContext = window.AudioContext || window.webkitAudioContext;
+      const ctx = new AudioContext();
+      const osc = ctx.createOscillator();
+      const gain = ctx.createGain();
+      osc.type = 'triangle';
+      osc.frequency.setValueAtTime(150, ctx.currentTime);
+      osc.frequency.exponentialRampToValueAtTime(50, ctx.currentTime + 0.1);
+      gain.gain.setValueAtTime(0.05, ctx.currentTime);
+      gain.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + 0.1);
+      osc.connect(gain);
+      gain.connect(ctx.destination);
+      osc.start();
+      osc.stop(ctx.currentTime + 0.1);
+    } catch (e) {}
+  };
+
+  useEffect(() => {
+    const handleMouseMove = (e) => {
+      setMousePos({
+        x: (e.clientX / window.innerWidth) * 100,
+        y: (e.clientY / window.innerHeight) * 100
+      });
+    };
+    window.addEventListener('mousemove', handleMouseMove);
+    return () => window.removeEventListener('mousemove', handleMouseMove);
+  }, []);
 
   useEffect(() => {
     fetchMovies();
@@ -61,6 +113,7 @@ export default function App() {
 
   const handleDelete = async (e, filename) => {
     e.stopPropagation();
+    playClickSound();
     if (!window.confirm('Точно удалить это видео?')) return;
     try {
       const res = await fetch(`${API_BASE}/movies/${encodeURIComponent(filename)}`, { method: 'DELETE' });
@@ -76,6 +129,7 @@ export default function App() {
   };
 
   const handleFetchFormats = async () => {
+    playClickSound();
     if (!dlUrl) return;
     setFetchingInfo(true);
     setDlInfo(null);
@@ -96,6 +150,7 @@ export default function App() {
   };
 
   const handleDownload = async (type, format_id = null) => {
+    playClickSound();
     try {
       await fetch(`${API_BASE}/download`, {
         method: 'POST',
@@ -112,6 +167,7 @@ export default function App() {
   };
 
   const cancelDownload = async (downloadId) => {
+    playClickSound();
     try {
       await fetch(`${API_BASE}/download/cancel`, {
         method: 'POST',
@@ -124,26 +180,36 @@ export default function App() {
     }
   };
 
+  const featuredMovie = movies.length > 0 ? movies[movies.length - 1] : null;
+
   return (
     <>
       <div 
         className="ambient-bg" 
-        style={{ backgroundImage: hoveredPoster ? `url(${hoveredPoster})` : 'none' }}
+        style={{ 
+          backgroundImage: hoveredPoster ? `url(${hoveredPoster})` : (featuredMovie ? `url(${featuredMovie.poster})` : 'none'),
+          backgroundPosition: `${mousePos.x}% ${mousePos.y}%`
+        }}
+      ></div>
+      
+      <div 
+        className="mouse-spotlight" 
+        style={{ left: `${mousePos.x}vw`, top: `${mousePos.y}vh` }}
       ></div>
 
       <div className="app-container">
         <header className="header">
-          <div className="logo">
+          <div className="logo" onClick={playClickSound} style={{cursor: 'pointer'}}>
             <Film color="#ff3366" size={38} />
             <span>Sonor</span>Flix
           </div>
           <div className="nav-buttons" style={{display: 'flex', gap: '1rem', alignItems: 'center'}}>
             {activeDownloads.length > 0 && (
-              <div className="active-dl-badge" onClick={() => setShowDownloader(true)} style={{cursor: 'pointer'}}>
+              <div className="active-dl-badge" onClick={() => { playClickSound(); setShowDownloader(true); }} style={{cursor: 'pointer'}}>
                 <div className="spinner"></div> Загрузок: {activeDownloads.length}
               </div>
             )}
-            <button className="btn" onClick={() => setShowDownloader(!showDownloader)}>
+            <button className="btn" onClick={() => { playClickSound(); setShowDownloader(!showDownloader); }} onMouseEnter={playHoverSound}>
               <DownloadCloud size={20} /> Загрузить медиа
             </button>
           </div>
@@ -163,7 +229,7 @@ export default function App() {
                   value={dlUrl}
                   onChange={e => setDlUrl(e.target.value)}
                 />
-                <button className="btn" onClick={handleFetchFormats} disabled={fetchingInfo}>
+                <button className="btn" onClick={handleFetchFormats} disabled={fetchingInfo} onMouseEnter={playHoverSound}>
                   {fetchingInfo ? 'Анализируем...' : 'Найти форматы'}
                 </button>
               </div>
@@ -178,11 +244,11 @@ export default function App() {
                     <p style={{marginBottom: '1rem', color: 'var(--text-secondary)'}}>Выберите качество:</p>
                     
                     <div className="format-selector">
-                      <button className="format-btn active" onClick={() => handleDownload('best')} style={{display: 'flex', alignItems: 'center', gap: '8px'}}>
+                      <button className="format-btn active" onClick={() => handleDownload('best')} onMouseEnter={playHoverSound} style={{display: 'flex', alignItems: 'center', gap: '8px'}}>
                         <Sparkles size={16} /> АВТО (Лучшее качество)
                       </button>
                       {dlInfo.formats.map(f => (
-                        <button key={f.format_id} className="format-btn" onClick={() => handleDownload('custom', f.format_id)}>
+                        <button key={f.format_id} className="format-btn" onClick={() => handleDownload('custom', f.format_id)} onMouseEnter={playHoverSound}>
                           {f.resolution} {f.fps} <small style={{opacity: 0.5}}>({f.filesize})</small>
                         </button>
                       ))}
@@ -201,7 +267,7 @@ export default function App() {
                           <strong>{dl.title}</strong>
                           <div style={{fontSize: '0.8rem', color: 'var(--text-secondary)'}}>Загрузка в процессе...</div>
                         </div>
-                        <button className="btn" style={{background: 'rgba(255,50,50,0.2)', color: '#ff4444', border: '1px solid #ff4444'}} onClick={() => cancelDownload(dl.id)}>
+                        <button className="btn" style={{background: 'rgba(255,50,50,0.2)', color: '#ff4444', border: '1px solid #ff4444'}} onClick={() => cancelDownload(dl.id)} onMouseEnter={playHoverSound}>
                           <X size={16} /> Отменить
                         </button>
                       </div>
@@ -212,15 +278,38 @@ export default function App() {
             </div>
           )}
 
+          {!showDownloader && featuredMovie && (
+            <div className="hero-banner">
+              <div className="hero-content">
+                <h1 className="hero-title">{featuredMovie.title}</h1>
+                <p className="hero-desc">Недавно загруженное видео. Готово к просмотру в лучшем качестве без рекламы и буферизации.</p>
+                <div className="hero-actions">
+                  <button className="hero-btn primary" onClick={() => { playClickSound(); setActiveMovie(featuredMovie); }} onMouseEnter={playHoverSound}>
+                    <Play size={24} fill="currentColor" /> Смотреть
+                  </button>
+                  <button className="hero-btn secondary" onMouseEnter={playHoverSound}>
+                    <Info size={24} /> Подробнее
+                  </button>
+                </div>
+              </div>
+              <div className="hero-gradient"></div>
+              <img src={featuredMovie.poster} alt="hero" className="hero-bg-img" />
+            </div>
+          )}
+
           {loading ? <div className="loader">Загрузка библиотеки...</div> : null}
           
+          <div className="section-header" style={{marginTop: '3rem', marginBottom: '1.5rem'}}>
+            <h2 className="section-title">Твоя библиотека</h2>
+          </div>
+
           <div className="movie-grid">
             {movies.map(movie => (
               <div 
                 key={movie.id} 
                 className="movie-card" 
-                onClick={() => setActiveMovie(movie)}
-                onMouseEnter={() => setHoveredPoster(movie.poster)}
+                onClick={() => { playClickSound(); setActiveMovie(movie); }}
+                onMouseEnter={() => { playHoverSound(); setHoveredPoster(movie.poster); }}
                 onMouseLeave={() => setHoveredPoster(null)}
               >
                 <div className="poster-container">
@@ -232,6 +321,7 @@ export default function App() {
                     className="delete-movie-btn"
                     onClick={(e) => handleDelete(e, movie.filename)}
                     title="Удалить видео"
+                    onMouseEnter={playHoverSound}
                   >
                     <Trash2 size={18} />
                   </button>
@@ -244,7 +334,7 @@ export default function App() {
           </div>
         </main>
 
-        {activeMovie && <CustomVideoPlayer movie={activeMovie} onClose={() => setActiveMovie(null)} />}
+        {activeMovie && <CustomVideoPlayer movie={activeMovie} onClose={() => { playClickSound(); setActiveMovie(null); }} />}
       </div>
     </>
   );
