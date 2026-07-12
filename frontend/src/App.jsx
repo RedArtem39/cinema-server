@@ -1,8 +1,10 @@
-import { useState, useRef, useEffect } from 'react';
-import { Play, X, Film, DownloadCloud, Volume2, VolumeX, Maximize, Pause, FastForward, Rewind, Tv, Trash2, Sparkles, Info } from 'lucide-react';
+import { useState, useEffect, useRef } from 'react';
+import { Play, X, Film, DownloadCloud, Volume2, VolumeX, Maximize, Pause, FastForward, Rewind, Tv, Trash2, Sparkles, CheckCircle, Search, Subtitles, Minimize2, Settings, Folder, ArrowLeft, Share2, Link, Copy } from 'lucide-react';
+import { io } from 'socket.io-client';
 import './index.css';
 
 const API_BASE = `http://${window.location.hostname}:5000/api`;
+const SOCKET_URL = `http://${window.location.hostname}:5000`;
 
 function formatTime(seconds) {
   if (isNaN(seconds)) return '00:00';
@@ -15,10 +17,26 @@ export default function App() {
   const [movies, setMovies] = useState([]);
   const [loading, setLoading] = useState(true);
   const [activeMovie, setActiveMovie] = useState(null);
+  const [isPlayerMinimized, setIsPlayerMinimized] = useState(false);
+  const [currentPlaylist, setCurrentPlaylist] = useState([]);
   const [hoveredPoster, setHoveredPoster] = useState(null);
-  
+  const [searchQuery, setSearchQuery] = useState('');
+  const [activeTab, setActiveTab] = useState('library');
+  const [showSettings, setShowSettings] = useState(false);
+  const [currentFolder, setCurrentFolder] = useState('');
+
+  // Game state
+  const socketRef = useRef(null);
+  const [gameScreen, setGameScreen] = useState('');
+  const [isGameActive, setIsGameActive] = useState(false);
+
   // Downloader state
   const [showDownloader, setShowDownloader] = useState(false);
+  const [downloaderTab, setDownloaderTab] = useState('direct'); // 'direct' or 'youtube'
+  const [ytSearchQuery, setYtSearchQuery] = useState('');
+  const [ytResults, setYtResults] = useState([]);
+  const [ytSearching, setYtSearching] = useState(false);
+  const [ytSelected, setYtSelected] = useState(new Set());
   const [dlUrl, setDlUrl] = useState('');
   const [dlInfo, setDlInfo] = useState(null);
   const [fetchingInfo, setFetchingInfo] = useState(false);
@@ -26,44 +44,6 @@ export default function App() {
 
   // Mouse spotlight
   const [mousePos, setMousePos] = useState({ x: 50, y: 50 });
-
-  // Sounds (Synthesized to avoid needing files)
-  const playHoverSound = () => {
-    try {
-      const AudioContext = window.AudioContext || window.webkitAudioContext;
-      if (!AudioContext) return;
-      const ctx = new AudioContext();
-      const osc = ctx.createOscillator();
-      const gain = ctx.createGain();
-      osc.type = 'sine';
-      osc.frequency.setValueAtTime(800, ctx.currentTime);
-      osc.frequency.exponentialRampToValueAtTime(300, ctx.currentTime + 0.1);
-      gain.gain.setValueAtTime(0.02, ctx.currentTime);
-      gain.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + 0.1);
-      osc.connect(gain);
-      gain.connect(ctx.destination);
-      osc.start();
-      osc.stop(ctx.currentTime + 0.1);
-    } catch (e) {}
-  };
-
-  const playClickSound = () => {
-    try {
-      const AudioContext = window.AudioContext || window.webkitAudioContext;
-      const ctx = new AudioContext();
-      const osc = ctx.createOscillator();
-      const gain = ctx.createGain();
-      osc.type = 'triangle';
-      osc.frequency.setValueAtTime(150, ctx.currentTime);
-      osc.frequency.exponentialRampToValueAtTime(50, ctx.currentTime + 0.1);
-      gain.gain.setValueAtTime(0.05, ctx.currentTime);
-      gain.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + 0.1);
-      osc.connect(gain);
-      gain.connect(ctx.destination);
-      osc.start();
-      osc.stop(ctx.currentTime + 0.1);
-    } catch (e) {}
-  };
 
   useEffect(() => {
     const handleMouseMove = (e) => {
@@ -75,20 +55,178 @@ export default function App() {
     window.addEventListener('mousemove', handleMouseMove);
     return () => window.removeEventListener('mousemove', handleMouseMove);
   }, []);
+  const [shareModal, setShareModal] = useState({ show: false, target: null, title: '' });
+  const [serverIps, setServerIps] = useState([]);
+  const [generatedLinks, setGeneratedLinks] = useState([]);
+  const openShareModal = async (e, filename, title, isFolder = false) => {
+    e.stopPropagation();
+    const targetPath = currentFolder ? `${currentFolder}/${filename}` : filename;
+    setShareModal({ show: true, target: targetPath, title: title });
+    try {
+      const res = await fetch(`${API_BASE}/ips`);
+      const ips = await res.json();
+      setServerIps(ips);
+    } catch (e) {
+      console.error(e);
+    }
+    setGeneratedLinks([]);
+  };
+
+  const generateShareLink = async (type) => {
+    try {
+      const res = await fetch(`${API_BASE}/share`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ target: shareModal.target, type })
+      });
+      const data = await res.json();
+      const currentPort = window.location.port || '80';
+      const protocol = window.location.protocol;
+      const links = serverIps.map(ipInfo => ({
+        name: ipInfo.name,
+        url: `${protocol}//${ipInfo.ip}:${currentPort}/?share=${data.token}`
+      }));
+      setGeneratedLinks(links);
+    } catch(e) {
+      alert('Error generating share link');
+    }
+  };
+  
+  const [guestMode, setGuestMode] = useState(false);
+  const [guestToken, setGuestToken] = useState(null);
+  const [guestSync, setGuestSync] = useState(false);
 
   useEffect(() => {
-    fetchMovies();
-    fetchActiveDownloads();
-    const interval = setInterval(() => {
-      fetchActiveDownloads();
-      fetchMovies();
-    }, 5000);
-    return () => clearInterval(interval);
-  }, []);
+    const params = new URLSearchParams(window.location.search);
+    const token = params.get('share');
+    if (token) {
+       setGuestMode(true);
+       setGuestToken(token);
+       fetch(`${API_BASE}/share/${token}`)
+         .then(res => res.json())
+         .then(data => {
+            if (data.error) return alert('Link is invalid or expired');
+            if (data.type === 'sync') setGuestSync(true);
+            if (data.target.includes('.')) {
+               setActiveMovie({ filename: data.target, title: data.target.split('/').pop().replace(/\.[^/.]+$/, "") });
+            } else {
+               setCurrentFolder(data.target);
+               fetchMovies(data.target);
+            }
+         });
+    } else {
+       fetchMovies();
+    }
+    
+    // Connect to WebSocket for instant updates
+    const socket = io(SOCKET_URL);
+    socketRef.current = socket;
+    
+    socket.on('active_downloads', (downloads) => {
+      setActiveDownloads(downloads);
+    });
 
-  const fetchMovies = async () => {
+    socket.on('movies_updated', () => {
+      fetchMovies(currentFolder);
+    });
+
+    socket.on('game_state', (state) => {
+      const canvas = document.getElementById('gameCanvas');
+      if (!canvas) return;
+      const ctx = canvas.getContext('2d');
+      
+      // Clear background
+      ctx.fillStyle = '#111';
+      ctx.fillRect(0, 0, 800, 480);
+      
+      const W = 80; const H = 24;
+      const TILE_W = 800 / W; const TILE_H = 480 / H;
+      
+      // Draw grid
+      ctx.strokeStyle = '#222';
+      ctx.lineWidth = 1;
+      for(let x=0; x<=W; x++) { ctx.beginPath(); ctx.moveTo(x*TILE_W, 0); ctx.lineTo(x*TILE_W, 480); ctx.stroke(); }
+      for(let y=0; y<=H; y++) { ctx.beginPath(); ctx.moveTo(0, y*TILE_H); ctx.lineTo(800, y*TILE_H); ctx.stroke(); }
+
+      // Particles (Blood)
+      for (let p of state.particles) {
+        ctx.fillStyle = `rgba(255, 0, 0, ${p.life})`;
+        ctx.fillRect(p.x * TILE_W - 4, p.y * TILE_H - 4, 8, 8);
+      }
+      
+      // Draw Player (Doomguy)
+      if (state.p.hp > 0) {
+        ctx.fillStyle = '#4CAF50'; // Green armor
+        ctx.beginPath();
+        ctx.arc(state.p.x * TILE_W, state.p.y * TILE_H, 10, 0, Math.PI*2);
+        ctx.fill();
+        
+        // Gun barrel
+        ctx.strokeStyle = '#999';
+        ctx.lineWidth = 4;
+        ctx.beginPath();
+        ctx.moveTo(state.p.x * TILE_W, state.p.y * TILE_H);
+        let dx = state.p.dirX || 0; let dy = state.p.dirY || -1;
+        if (dx === 0 && dy === 0) dy = -1;
+        ctx.lineTo(state.p.x * TILE_W + dx*18, state.p.y * TILE_H + dy*18);
+        ctx.stroke();
+      }
+      
+      // Draw Enemies
+      for (let e of state.enemies) {
+        if (e.type === 'Z') ctx.fillStyle = '#8B0000'; // Dark Red Zombie
+        else if (e.type === 'I') ctx.fillStyle = '#FF4500'; // Orange Imp
+        else ctx.fillStyle = '#FF1493'; // Pink Cacodemon
+        
+        ctx.beginPath();
+        ctx.arc(e.x * TILE_W, e.y * TILE_H, e.type === 'C' ? 14 : 10, 0, Math.PI*2);
+        ctx.fill();
+        
+        // Enemy eyes
+        ctx.fillStyle = '#FF0';
+        ctx.fillRect(e.x * TILE_W - 4, e.y * TILE_H - 4, 3, 3);
+        ctx.fillRect(e.x * TILE_W + 1, e.y * TILE_H - 4, 3, 3);
+      }
+      
+      // Draw Bullets
+      ctx.fillStyle = '#FFFF00';
+      for (let b of state.bullets) {
+        ctx.beginPath();
+        ctx.arc(b.x * TILE_W, b.y * TILE_H, 3, 0, Math.PI*2);
+        ctx.fill();
+      }
+      
+      // UI / HUD
+      ctx.fillStyle = '#FFF';
+      ctx.font = 'bold 18px "Courier New"';
+      if (state.p.hp > 0) {
+        ctx.fillText(`ЗДОРОВЬЕ: ${state.p.hp}%   ОЧКИ: ${state.p.score}`, 10, 25);
+        ctx.fillText(`ОРУЖИЕ: ${state.p.weapon === 'chainsaw' ? 'Бензопила' : 'Дробовик'}`, 10, 50);
+        ctx.font = '14px "Courier New"';
+        ctx.fillStyle = '#888';
+        ctx.fillText(`Управление: WASD + ЛКМ`, 540, 25);
+        ctx.fillText(`[1] Бензопила  [2] Дробовик`, 540, 50);
+      } else {
+        ctx.fillStyle = 'rgba(0, 0, 0, 0.7)';
+        ctx.fillRect(0, 0, 800, 480);
+        ctx.fillStyle = '#F00';
+        ctx.font = 'bold 48px "Courier New"';
+        ctx.textAlign = 'center';
+        ctx.fillText('ВЫ МЕРТВЫ', 400, 220);
+        ctx.fillStyle = '#FFF';
+        ctx.font = 'bold 24px "Courier New"';
+        ctx.fillText(`Итоговый счет: ${state.p.score}`, 400, 260);
+        ctx.fillText('Нажмите [R] чтобы начать заново', 400, 300);
+        ctx.textAlign = 'left';
+      }
+    });
+
+    return () => socket.disconnect();
+  }, [activeTab, currentFolder]);
+
+  const fetchMovies = async (folder = currentFolder) => {
     try {
-      const res = await fetch(`${API_BASE}/movies`);
+      const res = await fetch(`${API_BASE}/movies?folder=${encodeURIComponent(folder)}`);
       if (!res.ok) throw new Error('Failed to fetch movies');
       const data = await res.json();
       setMovies(data);
@@ -99,27 +237,119 @@ export default function App() {
     }
   };
 
-  const fetchActiveDownloads = async () => {
+  const downloadTorrent = async (hash, title) => {
     try {
-      const res = await fetch(`${API_BASE}/downloads`);
-      if (res.ok) {
-        const data = await res.json();
-        setActiveDownloads(data);
-      }
-    } catch (err) {
-      console.error(err);
+      await fetch(`${API_BASE}/torrent`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          hash: hash,
+          title: title || 'Загрузка торрента',
+          cover: `https://via.placeholder.com/300x450?text=Загрузка`,
+          synopsis: 'Скачано по Magnet-ссылке.'
+        })
+      });
+      alert('Торрент добавлен! Вы можете следить за процессом в Менеджере загрузок.');
+    } catch (e) {
+      alert('Ошибка при добавлении торрента');
     }
   };
 
-  const handleDelete = async (e, filename) => {
+  const startGame = () => {
+    setIsGameActive(true);
+    socketRef.current.emit('start_game');
+  };
+
+  useEffect(() => {
+    if (!isGameActive) return;
+
+    const pressedKeys = new Set();
+
+    const handleKeyDown = (e) => {
+      let key = null;
+      if (e.code === 'KeyW' || e.key === 'ц' || e.key === 'Ц') key = 'w';
+      if (e.code === 'KeyA' || e.key === 'ф' || e.key === 'Ф') key = 'a';
+      if (e.code === 'KeyS' || e.key === 'ы' || e.key === 'Ы') key = 's';
+      if (e.code === 'KeyD' || e.key === 'в' || e.key === 'В') key = 'd';
+      if (e.code === 'Space') key = 'space';
+      if (e.code === 'Digit1') key = '1';
+      if (e.code === 'Digit2') key = '2';
+      if (e.code === 'KeyR' || e.key === 'к' || e.key === 'К') key = 'r';
+
+      if (key && !pressedKeys.has(key)) {
+        pressedKeys.add(key);
+        if (key === 'space') e.preventDefault();
+        socketRef.current.emit('game_input', { type: 'keydown', key });
+      }
+    };
+
+    const handleKeyUp = (e) => {
+      let key = null;
+      if (e.code === 'KeyW' || e.key === 'ц' || e.key === 'Ц') key = 'w';
+      if (e.code === 'KeyA' || e.key === 'ф' || e.key === 'Ф') key = 'a';
+      if (e.code === 'KeyS' || e.key === 'ы' || e.key === 'Ы') key = 's';
+      if (e.code === 'KeyD' || e.key === 'в' || e.key === 'В') key = 'd';
+      if (e.code === 'Space') key = 'space';
+      if (e.code === 'Digit1') key = '1';
+      if (e.code === 'Digit2') key = '2';
+      if (e.code === 'KeyR' || e.key === 'к' || e.key === 'К') key = 'r';
+
+      if (key) {
+        pressedKeys.delete(key);
+        socketRef.current.emit('game_input', { type: 'keyup', key });
+      }
+    };
+
+    const handleMouseMove = (e) => {
+      const canvas = document.getElementById('gameCanvas');
+      if (!canvas) return;
+      const rect = canvas.getBoundingClientRect();
+      const mouseX = e.clientX - rect.left;
+      const mouseY = e.clientY - rect.top;
+      socketRef.current.emit('game_mouse', { x: mouseX, y: mouseY });
+    };
+
+    const handleMouseDown = (e) => {
+      if (e.button === 0) { // Left click
+        if (!pressedKeys.has('space')) {
+          pressedKeys.add('space');
+          socketRef.current.emit('game_input', { type: 'keydown', key: 'space' });
+        }
+      }
+    };
+
+    const handleMouseUp = (e) => {
+      if (e.button === 0) {
+        pressedKeys.delete('space');
+        socketRef.current.emit('game_input', { type: 'keyup', key: 'space' });
+      }
+    };
+
+    window.addEventListener('keydown', handleKeyDown);
+    window.addEventListener('keyup', handleKeyUp);
+    window.addEventListener('mousemove', handleMouseMove);
+    window.addEventListener('mousedown', handleMouseDown);
+    window.addEventListener('mouseup', handleMouseUp);
+    return () => {
+      window.removeEventListener('keydown', handleKeyDown);
+      window.removeEventListener('keyup', handleKeyUp);
+      window.removeEventListener('mousemove', handleMouseMove);
+      window.removeEventListener('mousedown', handleMouseDown);
+      window.removeEventListener('mouseup', handleMouseUp);
+    };
+  }, [isGameActive]);
+
+
+
+  const handleDelete = async (e, filename, isFolder = false) => {
     e.stopPropagation();
-    playClickSound();
-    if (!window.confirm('Точно удалить это видео?')) return;
+    if (!window.confirm(isFolder ? 'Точно удалить эту папку со всем содержимым?' : 'Точно удалить это видео?')) return;
     try {
-      const res = await fetch(`${API_BASE}/movies/${encodeURIComponent(filename)}`, { method: 'DELETE' });
+      const targetPath = currentFolder ? `${currentFolder}/${filename}` : filename;
+      const res = await fetch(`${API_BASE}/movies/${encodeURIComponent(targetPath)}`, { method: 'DELETE' });
       if (res.ok) {
-        setMovies(movies.filter(m => m.filename !== filename));
         if (hoveredPoster && hoveredPoster.includes(filename)) setHoveredPoster(null);
+        fetchMovies(currentFolder);
       } else {
         alert('Не удалось удалить файл');
       }
@@ -129,15 +359,38 @@ export default function App() {
   };
 
   const handleFetchFormats = async () => {
-    playClickSound();
     if (!dlUrl) return;
+    
+    const urls = dlUrl.split(/[\s,]+/).filter(u => u.trim() !== '');
+    
+    if (urls.length > 1) {
+      // Массовая загрузка (Bulk Download)
+      setFetchingInfo(true);
+      try {
+        await fetch(`${API_BASE}/download`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ urls: urls, type: 'best' })
+        });
+        setShowDownloader(false);
+        setDlUrl('');
+        alert('Массовая загрузка запущена! Видео будут скачаны в максимальном качестве.');
+      } catch (e) {
+        alert('Ошибка при запуске массовой загрузки');
+      } finally {
+        setFetchingInfo(false);
+      }
+      return;
+    }
+
+    // Режим одной ссылки
     setFetchingInfo(true);
     setDlInfo(null);
     try {
       const res = await fetch(`${API_BASE}/info`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ url: dlUrl })
+        body: JSON.stringify({ url: urls[0] })
       });
       const data = await res.json();
       if (res.ok) setDlInfo(data);
@@ -150,14 +403,12 @@ export default function App() {
   };
 
   const handleDownload = async (type, format_id = null) => {
-    playClickSound();
     try {
       await fetch(`${API_BASE}/download`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ url: dlUrl, type, format_id, title: dlInfo?.title })
       });
-      fetchActiveDownloads();
       setShowDownloader(false);
       setDlInfo(null);
       setDlUrl('');
@@ -166,28 +417,210 @@ export default function App() {
     }
   };
 
+  const searchYouTube = async () => {
+    if (!ytSearchQuery) return;
+    setYtSearching(true);
+    setYtResults([]);
+    try {
+      const res = await fetch(`${API_BASE}/youtube/search?q=${encodeURIComponent(ytSearchQuery)}`);
+      const data = await res.json();
+      setYtResults(data);
+    } catch (e) {
+      console.error(e);
+    } finally {
+      setYtSearching(false);
+    }
+  };
+
+  const handleYtDownloadSelected = async () => {
+    if (ytSelected.size === 0) return;
+    try {
+      const urls = Array.from(ytSelected).join('\\n');
+      await fetch(`${API_BASE}/download`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          urls: urls.split('\\n'),
+          type: 'best'
+        })
+      });
+      alert('Загрузка всех выбранных видео началась!');
+      setYtSelected(new Set());
+      setDownloaderTab('direct'); // switch back
+    } catch (e) {
+      alert('Ошибка при пакетной загрузке');
+    }
+  };
+
   const cancelDownload = async (downloadId) => {
-    playClickSound();
     try {
       await fetch(`${API_BASE}/download/cancel`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ downloadId })
       });
-      fetchActiveDownloads();
     } catch (e) {
       alert('Ошибка при отмене загрузки');
     }
   };
 
-  const featuredMovie = movies.length > 0 ? movies[movies.length - 1] : null;
+  // Smart Search & Grouping Logic
+  const filteredMovies = movies.filter(movie => {
+    if (!searchQuery) return true;
+    const q = searchQuery.toLowerCase();
+    return (
+      movie.title.toLowerCase().includes(q) ||
+      (movie.uploader && movie.uploader.toLowerCase().includes(q)) ||
+      (movie.description && movie.description.toLowerCase().includes(q))
+    );
+  });
+
+  const groupedMovies = filteredMovies.reduce((groups, movie) => {
+    const category = movie.uploader || 'Разное';
+    if (!groups[category]) groups[category] = [];
+    groups[category].push(movie);
+    return groups;
+  }, {});
+
+  const handlePlayMovie = (movie, playlist) => {
+    // Only pass videos to the playlist, ignore folders
+    const videoPlaylist = playlist.filter(m => m.type !== 'folder');
+    setCurrentPlaylist(videoPlaylist);
+    setActiveMovie(movie);
+  };
+
+  const handleNextMovie = () => {
+    if (!activeMovie || currentPlaylist.length === 0) return;
+    const currentIndex = currentPlaylist.findIndex(m => m.filename === activeMovie.filename);
+    if (currentIndex >= 0 && currentIndex < currentPlaylist.length - 1) {
+      setActiveMovie(currentPlaylist[currentIndex + 1]);
+    } else {
+      setActiveMovie(null); // Playlist finished
+    }
+  };
+
+  const featuredMovie = (movies.length > 0 && movies.filter(m => m.type !== 'folder').length > 0) 
+    ? movies.filter(m => m.type !== 'folder').pop() 
+    : null;
+
+  const handleBackFolder = () => {
+    if (!currentFolder) return;
+    const parts = currentFolder.split('/');
+    parts.pop();
+    const parentFolder = parts.join('/');
+    setCurrentFolder(parentFolder);
+  };
+
+  if (guestMode) {
+    if (activeMovie) {
+      return (
+        <div style={{width: '100vw', height: '100vh', background: '#000'}}>
+          <CustomVideoPlayer 
+             movie={activeMovie} 
+             onClose={() => setActiveMovie(null)} 
+             isMinimized={false}
+             syncMode={guestSync}
+             syncRoom={guestToken}
+             socket={socketRef.current}
+          />
+        </div>
+      );
+    }
+
+    return (
+      <div style={{minHeight: '100vh', width: '100vw', background: '#0f0f0f', color: '#fff', position: 'relative', overflow: 'hidden', fontFamily: 'sans-serif'}}>
+        {/* Dynamic Fullscreen Background */}
+        <div id="ps5-bg" style={{
+          position: 'absolute', inset: -50, 
+          backgroundImage: movies.length > 0 && movies[0].poster ? `url(${movies[0].poster})` : 'none', 
+          backgroundSize: 'cover', backgroundPosition: 'center',
+          filter: 'brightness(0.55) blur(20px)',
+          transition: 'background-image 0.5s ease-out',
+          zIndex: 0
+        }} />
+        {/* Gradients to darken edges for readability */}
+        <div style={{position: 'absolute', inset: 0, background: 'linear-gradient(to bottom, rgba(0,0,0,0.6) 0%, rgba(0,0,0,0.1) 40%, rgba(0,0,0,0.95) 100%)', zIndex: 1}} />
+
+        {/* Main Content Layer */}
+        <div className="ps5-layout-container" style={{position: 'relative', zIndex: 2, display: 'flex', flexDirection: 'column', height: '100vh', padding: '40px 60px'}}>
+          
+          {/* PS5 Nav */}
+          <div style={{display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: '40px'}}>
+            <div style={{display: 'flex', gap: '32px', fontSize: '18px', fontWeight: 600}}>
+               <span style={{color: '#fff', borderBottom: '3px solid #fff', paddingBottom: '6px', cursor: 'default'}}>Watch Party</span>
+               <span style={{color: 'rgba(255,255,255,0.5)', paddingBottom: '6px', cursor: 'default'}}>Медиа</span>
+            </div>
+            {guestSync && (
+              <div style={{display: 'flex', alignItems: 'center', gap: '8px', padding: '8px 16px', background: 'rgba(255,255,255,0.1)', backdropFilter: 'blur(12px)', borderRadius: '9999px'}}>
+                <div style={{width: '10px', height: '10px', background: '#fff', borderRadius: '50%', boxShadow: '0 0 10px rgba(255,255,255,0.8)'}}></div>
+                <span style={{fontSize: '14px', fontWeight: 600, color: '#fff', letterSpacing: '0.5px'}}>Синхронизация</span>
+              </div>
+            )}
+          </div>
+
+          {/* PS5 Carousel (Horizontal Row) */}
+          <div style={{display: 'flex', gap: '24px', overflowX: 'auto', paddingTop: '20px', paddingBottom: '40px', paddingLeft: '4px', paddingRight: '4px', marginTop: '-20px', marginLeft: '-4px', msOverflowStyle: 'none', scrollbarWidth: 'none'}} className="no-scrollbar ps5-carousel-container">
+             {movies.map((movie, index) => (
+                <div key={movie.id} className="ps5-card"
+                     onClick={() => handlePlayMovie(movie, movies)}
+                     onMouseEnter={() => {
+                       if (movie.poster) {
+                         const bg = document.getElementById('ps5-bg');
+                         if (bg) bg.style.backgroundImage = `url(${movie.poster})`;
+                       }
+                       const titleEl = document.getElementById('ps5-title');
+                       if (titleEl) titleEl.innerText = movie.title;
+                     }}
+                     style={{
+                       width: '220px', minWidth: '220px', height: '330px', 
+                       borderRadius: '24px', overflow: 'hidden', cursor: 'pointer',
+                       border: '4px solid transparent', transition: 'all 0.2s cubic-bezier(0.2, 0, 0, 1)',
+                       background: '#1a1a1a', outline: 'none'
+                     }}
+                     onMouseOver={e => { 
+                       e.currentTarget.style.border = '4px solid #fff'; 
+                       e.currentTarget.style.transform = 'translateY(-10px)'; 
+                       e.currentTarget.style.boxShadow = '0 20px 40px rgba(0,0,0,0.6)';
+                     }}
+                     onMouseOut={e => { 
+                       e.currentTarget.style.border = '4px solid transparent'; 
+                       e.currentTarget.style.transform = 'translateY(0)'; 
+                       e.currentTarget.style.boxShadow = 'none';
+                     }}
+                >
+                   {movie.poster ? (
+                     <img src={movie.poster} style={{width: '100%', height: '100%', objectFit: 'cover', display: 'block'}} alt={movie.title} />
+                   ) : (
+                     <div style={{width: '100%', height: '100%', display: 'flex', alignItems: 'center', justifyContent: 'center', background: '#222'}}><Film size={32} color="#666" /></div>
+                   )}
+                </div>
+             ))}
+          </div>
+
+          {/* Movie Details (Bottom Left) */}
+          <div style={{marginTop: 'auto', paddingBottom: '20px', maxWidth: '800px'}}>
+             {movies.length > 0 && <img src={movies[0].poster || ''} style={{display:'none'}} alt="preload" />}
+             <h1 id="ps5-title" style={{fontSize: '52px', fontWeight: 600, margin: '0 0 24px 0', lineHeight: 1.1, textShadow: '0 4px 12px rgba(0,0,0,0.6)', letterSpacing: '-1px'}}>
+               {movies.length > 0 ? movies[0].title : 'Нет доступного контента'}
+             </h1>
+             <div style={{display: 'flex', gap: '16px'}}>
+               <div style={{display: 'flex', alignItems: 'center', gap: '12px', background: 'rgba(255,255,255,0.1)', backdropFilter: 'blur(10px)', color: '#fff', padding: '16px 36px', borderRadius: '30px', fontSize: '18px', fontWeight: 600, border: '1px solid rgba(255,255,255,0.2)'}}>
+                 <svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="currentColor"><polygon points="5 3 19 12 5 21 5 3"></polygon></svg>
+                 Выберите карточку для запуска
+               </div>
+             </div>
+          </div>
+        </div>
+      </div>
+    );
+  }
 
   return (
     <>
       <div 
         className="ambient-bg" 
         style={{ 
-          backgroundImage: hoveredPoster ? `url(${hoveredPoster})` : (featuredMovie ? `url(${featuredMovie.poster})` : 'none'),
+          backgroundImage: hoveredPoster ? `url(${hoveredPoster})` : (featuredMovie && !searchQuery && activeTab === 'library' ? `url(${featuredMovie.poster})` : 'none'),
           backgroundPosition: `${mousePos.x}% ${mousePos.y}%`
         }}
       ></div>
@@ -198,62 +631,199 @@ export default function App() {
       ></div>
 
       <div className="app-container">
-        <header className="header">
-          <div className="logo" onClick={playClickSound} style={{cursor: 'pointer'}}>
-            <Film color="#ff3366" size={38} />
-            <span>Sonor</span>Flix
-          </div>
-          <div className="nav-buttons" style={{display: 'flex', gap: '1rem', alignItems: 'center'}}>
-            {activeDownloads.length > 0 && (
-              <div className="active-dl-badge" onClick={() => { playClickSound(); setShowDownloader(true); }} style={{cursor: 'pointer'}}>
-                <div className="spinner"></div> Загрузок: {activeDownloads.length}
+        <header className="header" style={{flexDirection: 'column', alignItems: 'stretch'}}>
+          <div className="header-top-row" style={{display: 'flex', justifyContent: 'space-between', alignItems: 'center', width: '100%'}}>
+            <div className="logo" style={{cursor: 'pointer'}} onClick={() => {setSearchQuery(''); setActiveTab('library'); setCurrentFolder('');}}>
+              <Film color="currentColor" size={38} />
+              <span>Sonor</span>Flix
+            </div>
+            
+            <div className="nav-buttons" style={{display: 'flex', gap: '1rem', alignItems: 'center'}}>
+              <div 
+                className={`tab-btn ${activeTab === 'library' ? 'active' : ''}`}
+                onClick={() => setActiveTab('library')}
+                style={{cursor: 'pointer', fontWeight: activeTab === 'library' ? 'bold' : 'normal', padding: '0.5rem 1rem'}}
+              >
+                Библиотека
               </div>
-            )}
-            <button className="btn" onClick={() => { playClickSound(); setShowDownloader(!showDownloader); }} onMouseEnter={playHoverSound}>
-              <DownloadCloud size={20} /> Загрузить медиа
-            </button>
+
+              <div 
+                  className={`tab-btn hide-on-mobile ${activeTab === 'steam' ? 'active' : ''}`}
+                  onClick={() => setActiveTab('steam')}
+                style={{cursor: 'pointer', fontWeight: activeTab === 'steam' ? 'bold' : 'normal', padding: '0.5rem 1rem', color: '#66c0f4'}}
+              >
+                Steam Link
+              </div>
+              
+              {activeDownloads.length > 0 && (
+                <div className="active-dl-badge" onClick={() => setShowDownloader(true)} style={{cursor: 'pointer'}}>
+                  <div className="spinner"></div> Загрузок: {activeDownloads.length}
+                </div>
+              )}
+              <button className="btn" onClick={() => setShowDownloader(!showDownloader)}>
+                <DownloadCloud size={20} /> Загрузить медиа
+              </button>
+            </div>
           </div>
         </header>
 
         <main className="main-content">
-          {showDownloader && (
+
+
+          {activeTab === 'steam' && (
+            <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', marginTop: '2rem', animation: 'fadeIn 0.5s ease', width: '100%' }}>
+              <h2 className="section-title" style={{ color: '#66c0f4' }}>Облачный Гейминг (Steam)</h2>
+              <p style={{ color: 'var(--text-secondary)', marginBottom: '1.5rem' }}>
+                Полноценный рабочий стол Linux с запущенным Steam. Управляй мышкой и клавиатурой прямо из браузера.
+              </p>
+              <button 
+                className="hero-btn primary"
+                onClick={() => {
+                  fetch('http://192.168.0.117:5000/api/steam/start')
+                    .then(() => alert('Steam запущен на сервере! (может потребоваться несколько секунд для его загрузки на экране)'))
+                    .catch(e => console.error(e));
+                }}
+                style={{
+                  fontSize: '1.1rem', padding: '0.8rem 2rem', marginBottom: '1.5rem',
+                  backgroundColor: '#171a21', color: '#66c0f4', border: '2px solid #66c0f4', boxShadow: 'none'
+                }}
+              >
+                ЗАПУСТИТЬ STEAM НА СЕРВЕРЕ
+              </button>
+              <div style={{ 
+                width: '100%', maxWidth: '1280px', height: '70vh', 
+                border: '2px solid #333', borderRadius: '12px', overflow: 'hidden', 
+                boxShadow: '0 10px 40px rgba(102, 192, 244, 0.15)', background: '#000' 
+              }}>
+                <iframe 
+                  src="http://192.168.0.117:6080/vnc.html?autoconnect=true&resize=scale"
+                  width="100%"
+                  height="100%"
+                  frameBorder="0"
+                  title="Steam Link noVNC"
+                ></iframe>
+              </div>
+              <p style={{ color: 'var(--text-secondary)', marginTop: '1rem', fontSize: '0.9rem' }}>
+                Если изображение не появилось, нажмите «Connect» внутри фрейма. 
+                <br />(Пароль для VNC не требуется).
+              </p>
+            </div>
+          )}
+
+          {activeTab === 'library' && (
+            <>
+              {showDownloader && (
             <div className="downloader-panel">
               <h2 className="section-title">Менеджер загрузок</h2>
-              <p style={{color: 'var(--text-secondary)'}}>TikTok / YouTube / Instagram напрямую на твой сервер</p>
-              
-              <div className="input-group">
-                <input 
-                  type="text" 
-                  className="url-input" 
-                  placeholder="Вставь ссылку сюда..."
-                  value={dlUrl}
-                  onChange={e => setDlUrl(e.target.value)}
-                />
-                <button className="btn" onClick={handleFetchFormats} disabled={fetchingInfo} onMouseEnter={playHoverSound}>
-                  {fetchingInfo ? 'Анализируем...' : 'Найти форматы'}
-                </button>
+              <p style={{color: 'var(--text-secondary)', marginBottom: '1.5rem'}}>TikTok / YouTube / Instagram / Torrents напрямую на твой сервер</p>
+              <div style={{ display: 'flex', gap: '1rem', marginBottom: '1.5rem', borderBottom: '1px solid #333', paddingBottom: '0.5rem' }}>
+                <div 
+                  onClick={() => setDownloaderTab('direct')} 
+                  style={{ cursor: 'pointer', fontWeight: downloaderTab === 'direct' ? 'bold' : 'normal', color: downloaderTab === 'direct' ? 'var(--accent-color)' : '#888' }}
+                >Прямые ссылки / Торренты</div>
+                <div 
+                  onClick={() => setDownloaderTab('youtube')} 
+                  style={{ cursor: 'pointer', fontWeight: downloaderTab === 'youtube' ? 'bold' : 'normal', color: downloaderTab === 'youtube' ? 'var(--accent-color)' : '#888' }}
+                >Поиск YouTube</div>
               </div>
-              
-              {dlInfo && (
-                <div className="dl-info-card">
-                  {dlInfo.thumbnail && (
-                    <img src={dlInfo.thumbnail} alt="thumb" className="dl-thumbnail" />
-                  )}
-                  <div className="dl-details">
-                    <h3 className="dl-title">{dlInfo.title}</h3>
-                    <p style={{marginBottom: '1rem', color: 'var(--text-secondary)'}}>Выберите качество:</p>
-                    
-                    <div className="format-selector">
-                      <button className="format-btn active" onClick={() => handleDownload('best')} onMouseEnter={playHoverSound} style={{display: 'flex', alignItems: 'center', gap: '8px'}}>
-                        <Sparkles size={16} /> АВТО (Лучшее качество)
-                      </button>
-                      {dlInfo.formats.map(f => (
-                        <button key={f.format_id} className="format-btn" onClick={() => handleDownload('custom', f.format_id)} onMouseEnter={playHoverSound}>
-                          {f.resolution} {f.fps} <small style={{opacity: 0.5}}>({f.filesize})</small>
-                        </button>
-                      ))}
-                    </div>
+
+              {downloaderTab === 'direct' && (
+                <>
+                  <div className="input-group" style={{alignItems: 'flex-start'}}>
+                    <textarea 
+                      className="url-input" 
+                      rows="4"
+                      placeholder="Вставь ссылки сюда, можно несколько сразу (по одной на строку)..."
+                      value={dlUrl}
+                      onChange={e => setDlUrl(e.target.value)}
+                      style={{resize: 'vertical', minHeight: '100px'}}
+                    />
+                    <button className="btn" onClick={handleFetchFormats} disabled={fetchingInfo} style={{height: '100px'}}>
+                      {fetchingInfo ? 'Обработка...' : 'Скачать'}
+                    </button>
                   </div>
+                  
+                  {dlInfo && (
+                    <div className="dl-info-card">
+                      {dlInfo.thumbnail && (
+                        <img src={dlInfo.thumbnail} alt="thumb" className="dl-thumbnail" />
+                      )}
+                      <div className="dl-details">
+                        <h3 className="dl-title">{dlInfo.title}</h3>
+                        <p style={{marginBottom: '1rem', color: 'var(--text-secondary)'}}>Выберите качество:</p>
+                        
+                        <div className="format-selector">
+                          <button className="format-btn active" onClick={() => handleDownload('best')} style={{display: 'flex', alignItems: 'center', gap: '8px'}}>
+                            <Sparkles size={16} /> АВТО (Лучшее качество)
+                          </button>
+                          {dlInfo.formats.map(f => (
+                            <button key={f.format_id} className="format-btn" onClick={() => handleDownload('custom', f.format_id)}>
+                              {f.resolution} {f.fps} <small style={{opacity: 0.5}}>({f.filesize})</small>
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+                    </div>
+                  )}
+                </>
+              )}
+
+              {downloaderTab === 'youtube' && (
+                <div style={{ display: 'flex', flexDirection: 'column', gap: '1rem' }}>
+                  <div className="share-row" style={{ display: 'flex', gap: '1rem' }}>
+                    <input 
+                      type="text" 
+                      className="url-input" 
+                      placeholder="Поиск по YouTube (например: MrBeast)..."
+                      value={ytSearchQuery}
+                      onChange={e => setYtSearchQuery(e.target.value)}
+                      onKeyDown={e => e.key === 'Enter' && searchYouTube()}
+                    />
+                    <button className="btn" onClick={searchYouTube} disabled={ytSearching}>
+                      <Search size={20} /> {ytSearching ? 'Ищем...' : 'Найти'}
+                    </button>
+                  </div>
+
+                  {ytResults.length > 0 && (
+                    <>
+                      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(200px, 1fr))', gap: '1rem', maxHeight: '400px', overflowY: 'auto', paddingRight: '10px' }}>
+                        {ytResults.map(res => {
+                          const isSelected = ytSelected.has(res.url);
+                          return (
+                            <div 
+                              key={res.id} 
+                              onClick={() => {
+                                const newSet = new Set(ytSelected);
+                                if (isSelected) newSet.delete(res.url);
+                                else newSet.add(res.url);
+                                setYtSelected(newSet);
+                              }}
+                              style={{ 
+                                background: isSelected ? 'rgba(229, 9, 20, 0.2)' : '#222', 
+                                border: `2px solid ${isSelected ? 'var(--accent-color)' : 'transparent'}`, 
+                                borderRadius: '8px', overflow: 'hidden', cursor: 'pointer', position: 'relative'
+                              }}
+                            >
+                              <img src={res.thumbnails?.[0]?.url || ''} alt="" style={{ width: '100%', height: '120px', objectFit: 'cover' }} />
+                              <div style={{ padding: '0.5rem', fontSize: '0.9rem' }}>
+                                <strong style={{ display: '-webkit-box', WebkitLineClamp: 2, WebkitBoxOrient: 'vertical', overflow: 'hidden' }}>{res.title}</strong>
+                                <div style={{ color: 'var(--text-secondary)', fontSize: '0.8rem', marginTop: '4px' }}>{res.duration_string}</div>
+                              </div>
+                              {isSelected && <CheckCircle size={24} color="var(--accent-color)" style={{ position: 'absolute', top: '5px', right: '5px', background: 'rgba(0,0,0,0.5)', borderRadius: '50%' }} />}
+                            </div>
+                          );
+                        })}
+                      </div>
+                      <button 
+                        className="hero-btn primary" 
+                        onClick={handleYtDownloadSelected}
+                        disabled={ytSelected.size === 0}
+                        style={{ marginTop: '1rem', width: '100%', opacity: ytSelected.size === 0 ? 0.5 : 1 }}
+                      >
+                        Скачать выбранные ({ytSelected.size})
+                      </button>
+                    </>
+                  )}
                 </div>
               )}
 
@@ -262,12 +832,14 @@ export default function App() {
                   <h3 className="section-title" style={{fontSize: '1.4rem'}}>Текущие загрузки</h3>
                   <div style={{display: 'flex', flexDirection: 'column', gap: '1rem', marginTop: '1rem'}}>
                     {activeDownloads.map(dl => (
-                      <div key={dl.id} className="active-dl-card" style={{display: 'flex', justifyContent: 'space-between', alignItems: 'center', background: 'rgba(0,0,0,0.4)', padding: '1rem', borderRadius: '12px'}}>
+                      <div key={dl.id} className="active-dl-card" style={{display: 'flex', justifyContent: 'space-between', alignItems: 'center', background: 'var(--bg-color)', border: '1px solid var(--border-color)', padding: '1rem', borderRadius: '4px'}}>
                         <div style={{flex: 1, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap'}}>
-                          <strong>{dl.title}</strong>
-                          <div style={{fontSize: '0.8rem', color: 'var(--text-secondary)'}}>Загрузка в процессе...</div>
+                          <strong>{dl.title || 'Torrent Download'}</strong>
+                          <div style={{fontSize: '0.8rem', color: 'var(--text-secondary)'}}>
+                            {dl.type === 'torrent' ? `Скорость: ${dl.speed} | Прогресс: ${dl.progress}` : 'Загрузка yt-dlp...'}
+                          </div>
                         </div>
-                        <button className="btn" style={{background: 'rgba(255,50,50,0.2)', color: '#ff4444', border: '1px solid #ff4444'}} onClick={() => cancelDownload(dl.id)} onMouseEnter={playHoverSound}>
+                        <button className="btn" onClick={() => cancelDownload(dl.id)}>
                           <X size={16} /> Отменить
                         </button>
                       </div>
@@ -277,18 +849,14 @@ export default function App() {
               )}
             </div>
           )}
-
-          {!showDownloader && featuredMovie && (
+              {!showDownloader && featuredMovie && !searchQuery && (
             <div className="hero-banner">
               <div className="hero-content">
                 <h1 className="hero-title">{featuredMovie.title}</h1>
-                <p className="hero-desc">Недавно загруженное видео. Готово к просмотру в лучшем качестве без рекламы и буферизации.</p>
+                <p className="hero-desc">{featuredMovie.description && featuredMovie.description.substring(0, 150)}...</p>
                 <div className="hero-actions">
-                  <button className="hero-btn primary" onClick={() => { playClickSound(); setActiveMovie(featuredMovie); }} onMouseEnter={playHoverSound}>
+                  <button className="hero-btn primary" onClick={() => handlePlayMovie(featuredMovie, movies)}>
                     <Play size={24} fill="currentColor" /> Смотреть
-                  </button>
-                  <button className="hero-btn secondary" onMouseEnter={playHoverSound}>
-                    <Info size={24} /> Подробнее
                   </button>
                 </div>
               </div>
@@ -297,50 +865,332 @@ export default function App() {
             </div>
           )}
 
+          <div className="search-container">
+            {currentFolder && (
+              <button 
+                className="btn" 
+                onClick={handleBackFolder}
+                style={{ marginRight: '1rem', display: 'flex', alignItems: 'center', gap: '8px' }}
+              >
+                <ArrowLeft size={20} /> Назад
+              </button>
+            )}
+            <input 
+              type="text" 
+              className="search-input" 
+              placeholder="Поиск по смыслу, автору или названию..."
+              value={searchQuery}
+              onChange={e => setSearchQuery(e.target.value)}
+            />
+          </div>
+
           {loading ? <div className="loader">Загрузка библиотеки...</div> : null}
           
-          <div className="section-header" style={{marginTop: '3rem', marginBottom: '1.5rem'}}>
-            <h2 className="section-title">Твоя библиотека</h2>
-          </div>
-
-          <div className="movie-grid">
-            {movies.map(movie => (
-              <div 
-                key={movie.id} 
-                className="movie-card" 
-                onClick={() => { playClickSound(); setActiveMovie(movie); }}
-                onMouseEnter={() => { playHoverSound(); setHoveredPoster(movie.poster); }}
-                onMouseLeave={() => setHoveredPoster(null)}
-              >
-                <div className="poster-container">
-                  <img src={movie.poster} alt={movie.title} className="poster" loading="lazy" />
-                  <div className="play-overlay">
-                    <button className="play-button"><Play fill="currentColor" size={30} /></button>
-                  </div>
-                  <button 
-                    className="delete-movie-btn"
-                    onClick={(e) => handleDelete(e, movie.filename)}
-                    title="Удалить видео"
-                    onMouseEnter={playHoverSound}
-                  >
-                    <Trash2 size={18} />
-                  </button>
-                </div>
-                <div className="movie-info">
-                  <div className="movie-title">{movie.title}</div>
-                </div>
+          {Object.entries(groupedMovies).map(([category, catMovies]) => (
+            <div key={category} className="category-section">
+              <div className="category-header">
+                <h3>{category}</h3>
+                <span className="category-count">{catMovies.length} видео</span>
               </div>
-            ))}
-          </div>
+              <div className="movie-grid">
+                {catMovies.map(movie => {
+                  if (movie.type === 'folder') {
+                    return (
+                      <div 
+                        key={movie.id} 
+                        className="movie-card" 
+                        onClick={() => setCurrentFolder(currentFolder ? `${currentFolder}/${movie.filename}` : movie.filename)}
+                      >
+                        <div className="poster-container" style={{background: '#222', display: 'flex', alignItems: 'center', justifyContent: 'center'}}>
+                          <Folder size={64} color="var(--accent-color)" />
+                          <button 
+                            className="delete-movie-btn"
+                            onClick={(e) => handleDelete(e, movie.filename, true)}
+                            title="Удалить папку"
+                          >
+                            <Trash2 size={18} />
+                          </button>
+                          <button 
+                            className="delete-movie-btn"
+                            style={{ top: '45px' }}
+                            onClick={(e) => openShareModal(e, movie.filename, movie.title, true)}
+                            title="Поделиться папкой"
+                          >
+                            <Share2 size={18} />
+                          </button>
+                        </div>
+                        <div className="movie-info">
+                          <div className="movie-title">{movie.title}</div>
+                        </div>
+                      </div>
+                    );
+                  }
+
+                  const watchedPercent = movie.progress.duration > 0 ? (movie.progress.time / movie.progress.duration) * 100 : 0;
+                  const isFinished = watchedPercent > 95;
+
+                  return (
+                    <div 
+                      key={movie.id} 
+                      className="movie-card" 
+                      onClick={() => handlePlayMovie(movie, catMovies)}
+                      onMouseEnter={() => setHoveredPoster(movie.poster)}
+                      onMouseLeave={() => setHoveredPoster(null)}
+                    >
+                      <div className="poster-container">
+                        <img src={movie.poster} alt={movie.title} className="poster" loading="lazy" />
+                        <div className="play-overlay">
+                          <button className="play-button"><Play fill="currentColor" size={30} /></button>
+                        </div>
+                        
+                        {/* Watch Progress Indicator */}
+                        {watchedPercent > 0 && !isFinished && (
+                          <div className="movie-card-progress">
+                            <div className="movie-card-progress-bar" style={{width: `${watchedPercent}%`}}></div>
+                          </div>
+                        )}
+                        {isFinished && (
+                          <div className="movie-card-finished">
+                            <CheckCircle size={16} color="white" /> Просмотрено
+                          </div>
+                        )}
+
+                        <button 
+                          className="delete-movie-btn"
+                          onClick={(e) => handleDelete(e, movie.filename, false)}
+                          title="Удалить видео"
+                        >
+                          <Trash2 size={18} />
+                        </button>
+                        <button 
+                          className="delete-movie-btn"
+                          style={{ top: '45px' }}
+                          onClick={(e) => openShareModal(e, movie.filename, movie.title, false)}
+                          title="Поделиться видео"
+                        >
+                          <Share2 size={18} />
+                        </button>
+                      </div>
+                      <div className="movie-info">
+                        <div className="movie-title">{movie.title}</div>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+          ))}
+
+          {filteredMovies.length === 0 && !loading && searchQuery && (
+            <div style={{textAlign: 'center', color: 'var(--text-secondary)', marginTop: '4rem'}}>
+              Ничего не найдено по запросу "{searchQuery}"
+            </div>
+          )}
+          
+          {movies.length === 0 && !loading && !searchQuery && (
+            <div style={{textAlign: 'center', color: 'var(--text-secondary)', marginTop: '4rem'}}>
+              <h2 style={{fontFamily: 'var(--font-serif)', marginBottom: '1rem'}}>Ваша библиотека пуста</h2>
+              <p>Нажмите "Загрузить медиа", чтобы добавить видео, фильмы или торренты.</p>
+            </div>
+          )}
+            </>
+          )}
         </main>
 
-        {activeMovie && <CustomVideoPlayer movie={activeMovie} onClose={() => { playClickSound(); setActiveMovie(null); }} />}
+        {activeMovie && (
+          <CustomVideoPlayer 
+            movie={activeMovie} 
+            isMinimized={isPlayerMinimized}
+            onMinimize={() => setIsPlayerMinimized(true)}
+            onMaximize={() => setIsPlayerMinimized(false)}
+            onClose={() => { setActiveMovie(null); setIsPlayerMinimized(false); fetchMovies(); }} 
+            onEnded={handleNextMovie}
+          />
+        )}
+
+        {shareModal.show && (
+          <div className="modal-overlay" onClick={() => setShareModal({show: false, target: null, title: '', isFolder: false})}>
+            <div className="modal-content" onClick={e => e.stopPropagation()} style={{ maxWidth: '600px', background: 'var(--bg-color)', borderRadius: '24px', overflow: 'hidden', border: '1px solid rgba(255,255,255,0.05)', boxShadow: '0 25px 50px -12px rgba(0,0,0,0.5)' }}>
+              <div style={{padding: '24px 32px', background: 'linear-gradient(to right, rgba(34,197,94,0.05), transparent)', borderBottom: '1px solid rgba(255,255,255,0.05)', display: 'flex', justifyContent: 'space-between', alignItems: 'center'}}>
+                <h2 style={{margin: 0, display: 'flex', alignItems: 'center', gap: 12, fontSize: 22, fontWeight: 600}}>
+                  <Share2 size={24} color="#22c55e" />
+                  Поделиться
+                </h2>
+                <button 
+                  onClick={() => setShareModal({show: false, target: null, title: '', isFolder: false})}
+                  style={{background: 'transparent', border: 'none', color: '#888', cursor: 'pointer', padding: 8, display: 'flex', borderRadius: '50%', transition: 'background 0.2s'}}
+                  onMouseOver={e => e.currentTarget.style.background = 'rgba(255,255,255,0.1)'}
+                  onMouseOut={e => e.currentTarget.style.background = 'transparent'}
+                >
+                  <X size={20} />
+                </button>
+              </div>
+              <div style={{padding: '32px'}}>
+                <div style={{marginBottom: 30, display: 'flex', alignItems: 'center', gap: 15, background: 'rgba(0,0,0,0.3)', padding: '16px 20px', borderRadius: 16}}>
+                  {shareModal.isFolder ? <Folder size={32} color="#888" /> : <Film size={32} color="#888" />}
+                  <div style={{flex: 1, overflow: 'hidden'}}>
+                    <div style={{fontSize: 13, color: '#888', marginBottom: 4}}>Объект для шаринга</div>
+                    <div style={{fontSize: 16, fontWeight: 600, color: 'white', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis'}}>{shareModal.title}</div>
+                  </div>
+                </div>
+                
+                {generatedLinks.length === 0 ? (
+                  <div style={{display: 'flex', flexDirection: 'column', gap: 15}}>
+                    <h3 style={{margin: '0 0 10px 0', fontSize: 16, color: '#ccc', fontWeight: 500}}>Выберите режим доступа:</h3>
+                    <div style={{display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 15}}>
+                      <button 
+                        onClick={() => generateShareLink('solo')}
+                        style={{
+                          padding: '20px', 
+                          borderRadius: '16px', 
+                          border: '1px solid rgba(255,255,255,0.1)', 
+                          background: 'rgba(255,255,255,0.02)', 
+                          color: 'white', 
+                          cursor: 'pointer',
+                          display: 'flex',
+                          flexDirection: 'column',
+                          alignItems: 'center',
+                          gap: 12,
+                          transition: 'all 0.2s'
+                        }}
+                        onMouseOver={e => { e.currentTarget.style.background = 'rgba(255,255,255,0.05)'; e.currentTarget.style.borderColor = 'rgba(255,255,255,0.2)'; }}
+                        onMouseOut={e => { e.currentTarget.style.background = 'rgba(255,255,255,0.02)'; e.currentTarget.style.borderColor = 'rgba(255,255,255,0.1)'; }}
+                      >
+                        <div style={{background: 'rgba(255,255,255,0.1)', padding: 12, borderRadius: '50%'}}>
+                          <Film size={24} color="#fff" />
+                        </div>
+                        <div>
+                          <div style={{fontWeight: 600, fontSize: 15, marginBottom: 4}}>Обычный просмотр</div>
+                          <div style={{fontSize: 12, color: '#888'}}>Каждый смотрит независимо</div>
+                        </div>
+                      </button>
+                      
+                      <button 
+                        onClick={() => generateShareLink('sync')}
+                        style={{
+                          padding: '20px', 
+                          borderRadius: '16px', 
+                          border: '1px solid rgba(34,197,94,0.3)', 
+                          background: 'rgba(34,197,94,0.05)', 
+                          color: 'white', 
+                          cursor: 'pointer',
+                          display: 'flex',
+                          flexDirection: 'column',
+                          alignItems: 'center',
+                          gap: 12,
+                          transition: 'all 0.2s'
+                        }}
+                        onMouseOver={e => { e.currentTarget.style.background = 'rgba(34,197,94,0.1)'; e.currentTarget.style.boxShadow = '0 0 20px rgba(34,197,94,0.1)'; }}
+                        onMouseOut={e => { e.currentTarget.style.background = 'rgba(34,197,94,0.05)'; e.currentTarget.style.boxShadow = 'none'; }}
+                      >
+                        <div style={{background: '#22c55e', padding: 12, borderRadius: '50%', boxShadow: '0 0 15px rgba(34,197,94,0.5)'}}>
+                          <Share2 size={24} color="#000" />
+                        </div>
+                        <div>
+                          <div style={{fontWeight: 600, fontSize: 15, marginBottom: 4, color: '#22c55e'}}>Watch Party</div>
+                          <div style={{fontSize: 12, color: '#888'}}>Синхронная пауза и перемотка</div>
+                        </div>
+                      </button>
+                    </div>
+                  </div>
+                ) : (
+                  <div style={{animation: 'fadeIn 0.3s ease-out'}}>
+                    <div style={{display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 15}}>
+                      <h4 style={{margin: 0, color: 'white', fontSize: 16, fontWeight: 500}}>Ссылки готовы</h4>
+                      <button 
+                        onClick={() => setGeneratedLinks([])}
+                        style={{background: 'none', border: 'none', color: '#22c55e', fontSize: 14, cursor: 'pointer', fontWeight: 500}}
+                      >
+                        Изменить режим
+                      </button>
+                    </div>
+                    
+                    <div style={{display: 'flex', flexDirection: 'column', gap: 12}}>
+                      {generatedLinks.map((link, idx) => (
+                        <div key={idx} className="share-row" style={{
+                          display: 'flex', 
+                          alignItems: 'center', 
+                          gap: 15, 
+                          background: 'rgba(0,0,0,0.3)', 
+                          border: '1px solid rgba(255,255,255,0.05)',
+                          padding: '12px 16px', 
+                          borderRadius: 16,
+                          transition: 'border-color 0.2s'
+                        }}
+                        onMouseOver={e => e.currentTarget.style.borderColor = 'rgba(34,197,94,0.3)'}
+                        onMouseOut={e => e.currentTarget.style.borderColor = 'rgba(255,255,255,0.05)'}>
+                          <div style={{background: 'rgba(255,255,255,0.05)', padding: 10, borderRadius: 12}}>
+                            <Link size={18} color={link.name.toLowerCase().includes('radmin') ? '#22c55e' : '#aaa'} />
+                          </div>
+                          <div style={{flex: 1, textAlign: 'left', overflow: 'hidden'}}>
+                            <div style={{fontSize: 13, color: link.name.toLowerCase().includes('radmin') ? '#22c55e' : '#aaa', fontWeight: 600, marginBottom: 2}}>{link.name}</div>
+                            <div style={{fontSize: 14, color: 'white', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis'}}>{link.url}</div>
+                          </div>
+                          <button 
+                            onClick={(e) => { 
+                              const btn = e.currentTarget;
+                              const originalHTML = btn.innerHTML;
+                              
+                              const showSuccess = () => {
+                                btn.innerHTML = '<svg xmlns="http://www.w3.org/2000/svg" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="#22c55e" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"></polyline></svg>';
+                                setTimeout(() => {
+                                  btn.innerHTML = originalHTML;
+                                }, 1500);
+                              };
+
+                              if (navigator.clipboard && window.isSecureContext) {
+                                navigator.clipboard.writeText(link.url).then(showSuccess);
+                              } else {
+                                const textArea = document.createElement('textarea');
+                                textArea.value = link.url;
+                                textArea.style.position = 'fixed';
+                                textArea.style.left = '-999999px';
+                                document.body.appendChild(textArea);
+                                textArea.focus();
+                                textArea.select();
+                                try {
+                                  document.execCommand('copy');
+                                  showSuccess();
+                                } catch (err) {
+                                  console.error(err);
+                                }
+                                textArea.remove();
+                              }
+                            }}
+                            title="Копировать"
+                            style={{
+                              background: 'transparent', 
+                              border: 'none',
+                              padding: 8,
+                              display: 'flex', 
+                              alignItems: 'center', 
+                              justifyContent: 'center',
+                              cursor: 'pointer',
+                              transition: 'transform 0.1s',
+                              color: '#888'
+                            }}
+                            onMouseOver={e => e.currentTarget.style.color = '#fff'}
+                            onMouseOut={e => e.currentTarget.style.color = '#888'}
+                            onMouseDown={e => e.currentTarget.style.transform = 'scale(0.9)'}
+                            onMouseUp={e => e.currentTarget.style.transform = 'scale(1)'}
+                          >
+                            <Copy size={20} color="currentColor" />
+                          </button>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                )}
+              </div>
+            </div>
+          </div>
+        )}
       </div>
     </>
   );
 }
 
-function CustomVideoPlayer({ movie, onClose }) {
+function CustomVideoPlayer({ movie, onClose, onEnded, isMinimized, onMinimize, onMaximize, syncMode, syncRoom, socket }) {
   const videoRef = useRef(null);
   const [isPlaying, setIsPlaying] = useState(true);
   const [progress, setProgress] = useState(0);
@@ -349,12 +1199,59 @@ function CustomVideoPlayer({ movie, onClose }) {
   const [isMuted, setIsMuted] = useState(false);
   const [showControls, setShowControls] = useState(true);
   const [isCasting, setIsCasting] = useState(false);
+  const [subsEnabled, setSubsEnabled] = useState(true);
+  const [playbackRate, setPlaybackRate] = useState(1);
   const timeoutRef = useRef(null);
+  const lastSavedTime = useRef(0);
+
+  const emitSync = (event) => {
+    if (syncMode && socket && videoRef.current) {
+      socket.emit(event, { room: syncRoom, time: videoRef.current.currentTime });
+    }
+  };
 
   useEffect(() => {
-    document.body.style.overflow = 'hidden';
+    if (!syncMode || !socket || !videoRef.current) return;
+    
+    socket.emit('join_room', syncRoom);
+    
+    const handleSyncPlay = (time) => {
+      if (Math.abs(videoRef.current.currentTime - time) > 1) {
+        videoRef.current.currentTime = time;
+      }
+      videoRef.current.play();
+      setIsPlaying(true);
+    };
+    
+    const handleSyncPause = (time) => {
+      videoRef.current.currentTime = time;
+      videoRef.current.pause();
+      setIsPlaying(false);
+    };
+    
+    const handleSyncSeek = (time) => {
+      videoRef.current.currentTime = time;
+    };
+    
+    socket.on('sync_play', handleSyncPlay);
+    socket.on('sync_pause', handleSyncPause);
+    socket.on('sync_seek', handleSyncSeek);
+    
+    return () => {
+      socket.off('sync_play', handleSyncPlay);
+      socket.off('sync_pause', handleSyncPause);
+      socket.off('sync_seek', handleSyncSeek);
+    };
+  }, [syncMode, syncRoom, socket]);
+
+  useEffect(() => {
+    if (isMinimized) {
+      document.body.style.overflow = 'auto';
+    } else {
+      document.body.style.overflow = 'hidden';
+    }
     return () => { document.body.style.overflow = 'auto'; };
-  }, []);
+  }, [isMinimized]);
 
   const handleMouseMove = () => {
     setShowControls(true);
@@ -369,9 +1266,11 @@ function CustomVideoPlayer({ movie, onClose }) {
     if (videoRef.current.paused) {
       videoRef.current.play();
       setIsPlaying(true);
+      emitSync('sync_play');
     } else {
       videoRef.current.pause();
       setIsPlaying(false);
+      emitSync('sync_pause');
     }
   };
 
@@ -397,12 +1296,79 @@ function CustomVideoPlayer({ movie, onClose }) {
     }
   };
 
+  const saveProgress = async (time, total) => {
+    try {
+      await fetch(`${API_BASE}/progress`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ filename: movie.filename, time, duration: total })
+      });
+    } catch (e) {}
+  };
+
   const handleTimeUpdate = () => {
-    if (isCasting) return;
+    if (isCasting || !videoRef.current) return;
     const current = videoRef.current.currentTime;
     const total = videoRef.current.duration;
     setCurrentTime(current);
     setProgress((current / total) * 100);
+
+    // Save progress every 5 seconds
+    if (Math.abs(current - lastSavedTime.current) > 5) {
+      saveProgress(current, total);
+      lastSavedTime.current = current;
+    }
+  };
+
+  const [audioTracks, setAudioTracks] = useState([]);
+  const [textTracks, setTextTracks] = useState([]);
+  const [showSettings, setShowSettings] = useState(false);
+  const canvasRef = useRef(null);
+
+  // Ambilight effect
+  useEffect(() => {
+    if (isMinimized || !videoRef.current || !canvasRef.current || isCasting) return;
+    
+    let animationFrame;
+    const drawAmbilight = () => {
+      if (videoRef.current && !videoRef.current.paused && !videoRef.current.ended) {
+        const ctx = canvasRef.current.getContext('2d');
+        ctx.drawImage(videoRef.current, 0, 0, canvasRef.current.width, canvasRef.current.height);
+      }
+      animationFrame = requestAnimationFrame(drawAmbilight);
+    };
+    
+    videoRef.current.addEventListener('play', () => {
+      animationFrame = requestAnimationFrame(drawAmbilight);
+    });
+    
+    return () => cancelAnimationFrame(animationFrame);
+  }, [isMinimized, isCasting]);
+
+  const handleLoadedMetadata = () => {
+    if (videoRef.current) {
+      setDuration(videoRef.current.duration);
+      if (movie.progress && movie.progress.time > 0 && movie.progress.time < videoRef.current.duration - 10) {
+        videoRef.current.currentTime = movie.progress.time;
+      }
+      
+      // Load available tracks for the settings menu
+      const aTracks = [];
+      if (videoRef.current.audioTracks) {
+        for (let i = 0; i < videoRef.current.audioTracks.length; i++) {
+          aTracks.push(videoRef.current.audioTracks[i]);
+        }
+      }
+      setAudioTracks(aTracks);
+      
+      const tTracks = [];
+      if (videoRef.current.textTracks) {
+        for (let i = 0; i < videoRef.current.textTracks.length; i++) {
+          tTracks.push(videoRef.current.textTracks[i]);
+        }
+      }
+      setTextTracks(tTracks);
+    }
   };
 
   const handleProgressClick = (e) => {
@@ -410,6 +1376,14 @@ function CustomVideoPlayer({ movie, onClose }) {
     const rect = e.currentTarget.getBoundingClientRect();
     const pos = (e.clientX - rect.left) / rect.width;
     videoRef.current.currentTime = pos * videoRef.current.duration;
+    emitSync('sync_seek');
+  };
+
+  const changePlaybackRate = (rate) => {
+    if (videoRef.current) {
+      videoRef.current.playbackRate = rate;
+      setPlaybackRate(rate);
+    }
   };
 
   const toggleMute = () => {
@@ -423,17 +1397,51 @@ function CustomVideoPlayer({ movie, onClose }) {
     else document.exitFullscreen();
   };
 
-  const skip = (amount) => {
-    if (isCasting) return;
-    videoRef.current.currentTime += amount;
+  const toggleSubtitles = () => {
+    setShowSettings(!showSettings);
+  };
+
+  const selectAudioTrack = (index) => {
+    if (!videoRef.current.audioTracks) return;
+    for (let i = 0; i < videoRef.current.audioTracks.length; i++) {
+      videoRef.current.audioTracks[i].enabled = (i === index);
+    }
+    setShowSettings(false);
+  };
+
+  const selectTextTrack = (index) => {
+    if (!videoRef.current.textTracks) return;
+    for (let i = 0; i < videoRef.current.textTracks.length; i++) {
+      videoRef.current.textTracks[i].mode = (i === index) ? 'showing' : 'hidden';
+    }
+    setShowSettings(false);
+  };
+
+  const turnOffSubtitles = () => {
+    for (let i = 0; i < videoRef.current.textTracks.length; i++) {
+      videoRef.current.textTracks[i].mode = 'hidden';
+    }
+    setShowSettings(false);
   };
 
   return (
-    <div className="player-overlay" onMouseMove={handleMouseMove}>
-      <button className="close-btn" onClick={onClose}><X size={28} /></button>
+    <div className={isMinimized ? "player-minimized" : "player-overlay"} onMouseMove={handleMouseMove}>
+      <button className="close-btn" onClick={onClose} style={{ zIndex: 100 }}><X size={28} /></button>
       
-      <div className={`player-wrapper ${isCasting ? 'casting-mode' : ''}`}>
+      <div className={`player-wrapper ${isCasting ? 'casting-mode' : ''}`} onClick={isMinimized ? onMaximize : undefined} style={{cursor: isMinimized ? 'pointer' : 'default'}}>
         
+        {!isMinimized && !isCasting && (
+          <canvas
+            ref={canvasRef}
+            width="160" height="90"
+            style={{
+              position: 'absolute', top: '50%', left: '50%', transform: 'translate(-50%, -50%)',
+              width: '100%', height: '100%', filter: 'blur(80px) saturate(200%)',
+              opacity: 0.7, zIndex: -1, pointerEvents: 'none'
+            }}
+          />
+        )}
+
         {isCasting ? (
           <div className="cast-screen">
             <Tv size={80} color="var(--accent-color)" />
@@ -447,46 +1455,101 @@ function CustomVideoPlayer({ movie, onClose }) {
           <video 
             ref={videoRef}
             autoPlay 
-            onClick={togglePlay}
+            onClick={!isMinimized && !showSettings ? togglePlay : undefined}
             onTimeUpdate={handleTimeUpdate}
-            onLoadedMetadata={(e) => setDuration(e.target.duration)}
-            src={`${API_BASE}/stream/${encodeURIComponent(movie.filename)}`}
-          />
+            onLoadedMetadata={handleLoadedMetadata}
+            onEnded={onEnded}
+            crossOrigin="anonymous"
+            style={isMinimized ? {pointerEvents: 'none'} : {}}
+          >
+            <source src={`${API_BASE}/stream/${encodeURIComponent(movie.filename)}`} type="video/mp4" />
+            {movie.subs && movie.subs.map((s, i) => (
+              <track key={i} src={s.src} kind="subtitles" srcLang={s.srclang} label={s.label} default={i === 0 && subsEnabled} />
+            ))}
+          </video>
         )}
         
-        <div className={`custom-controls ${showControls ? 'active' : ''}`}>
-          <div className="progress-bar" onClick={handleProgressClick}>
-            <div className="progress-filled" style={{ width: `${progress}%` }}></div>
+        {!isMinimized && showSettings && (
+          <div style={{
+            position: 'absolute', bottom: '80px', right: '20px',
+            background: 'rgba(0,0,0,0.85)', padding: '1rem', borderRadius: '8px',
+            border: '1px solid #333', backdropFilter: 'blur(10px)', color: '#fff',
+            zIndex: 50, minWidth: '200px'
+          }}>
+            <h4 style={{ marginBottom: '10px', color: 'var(--text-secondary)' }}>Аудиодорожки</h4>
+            {audioTracks.length > 0 ? (
+              audioTracks.map((t, i) => (
+                <div key={i} onClick={() => selectAudioTrack(i)} style={{ padding: '5px', cursor: 'pointer', background: t.enabled ? '#333' : 'transparent', borderRadius: '4px' }}>
+                  {t.label || `Дорожка ${i + 1}`} {t.language ? `(${t.language})` : ''}
+                </div>
+              ))
+            ) : (
+              <div style={{ fontSize: '0.8rem', opacity: 0.6 }}>Аудиодорожки не поддерживаются вашим браузером.</div>
+            )}
+            
+            <h4 style={{ marginTop: '15px', marginBottom: '10px', color: 'var(--text-secondary)' }}>Субтитры</h4>
+            <div onClick={turnOffSubtitles} style={{ padding: '5px', cursor: 'pointer', borderRadius: '4px' }}>Отключить</div>
+            {textTracks.length > 0 ? (
+              textTracks.map((t, i) => (
+                <div key={i} onClick={() => selectTextTrack(i)} style={{ padding: '5px', cursor: 'pointer', background: t.mode === 'showing' ? '#333' : 'transparent', borderRadius: '4px' }}>
+                  {t.label || `Субтитры ${i + 1}`} {t.language ? `(${t.language})` : ''}
+                </div>
+              ))
+            ) : (
+              <div style={{ fontSize: '0.8rem', opacity: 0.6 }}>Встроенных субтитров нет.</div>
+            )}
+            
+            <h4 style={{ marginTop: '15px', marginBottom: '10px', color: 'var(--text-secondary)' }}>Скорость воспроизведения</h4>
+            <div style={{ display: 'flex', gap: '5px', flexWrap: 'wrap' }}>
+              {[0.25, 0.5, 0.75, 1, 1.25, 1.5, 2].map(rate => (
+                <div key={rate} onClick={() => changePlaybackRate(rate)} style={{ padding: '5px 8px', cursor: 'pointer', background: playbackRate === rate ? 'var(--accent-color)' : '#333', borderRadius: '4px', fontSize: '12px' }}>
+                  {rate}x
+                </div>
+              ))}
+            </div>
           </div>
-          
-          <div className="controls-main">
-            <div className="controls-left">
-              <button className="control-btn play-toggle-btn" onClick={togglePlay} disabled={isCasting}>
-                {isPlaying ? <Pause fill="currentColor" size={24} /> : <Play fill="currentColor" size={24} style={{marginLeft: '4px'}} />}
-              </button>
-              <button className="control-btn" onClick={() => skip(-10)} disabled={isCasting}><Rewind fill="currentColor" size={24} /></button>
-              <button className="control-btn" onClick={() => skip(10)} disabled={isCasting}><FastForward fill="currentColor" size={24} /></button>
-              <button className="control-btn" onClick={toggleMute} disabled={isCasting}>
-                {isMuted ? <VolumeX size={24} /> : <Volume2 size={24} />}
-              </button>
-              <div className="time-display">
-                {isCasting ? 'CASTING' : `${formatTime(currentTime)} / ${formatTime(duration)}`}
-              </div>
+        )}
+
+        {!isMinimized && (
+          <div className={`custom-controls ${showControls ? 'active' : ''}`}>
+            <div className="progress-bar" onClick={handleProgressClick}>
+              <div className="progress-filled" style={{ width: `${progress}%` }}></div>
             </div>
             
-            <div className="controls-right">
-              <button 
-                className={`control-btn cast-btn ${isCasting ? 'active-cast' : ''}`} 
-                onClick={toggleCast}
-                title="Play on Server Screen (Steam Link)"
-              >
-                <Tv size={24} color={isCasting ? "var(--accent-color)" : "white"} />
-              </button>
-              <span style={{color: 'white', fontWeight: 700, fontSize: '1.2rem', marginLeft: '1rem'}}>{movie.title}</span>
-              <button className="control-btn" onClick={toggleFullscreen} style={{marginLeft: '1rem'}}><Maximize size={24} /></button>
+            <div className="controls-main">
+              <div className="controls-left">
+                <button className="control-btn play-toggle-btn" onClick={togglePlay} disabled={isCasting}>
+                  {isPlaying ? <Pause fill="currentColor" size={24} /> : <Play fill="currentColor" size={24} style={{marginLeft: '4px'}} />}
+                </button>
+                <button className="control-btn" onClick={() => skip(-10)} disabled={isCasting}><Rewind fill="currentColor" size={24} /></button>
+                <button className="control-btn" onClick={() => skip(10)} disabled={isCasting}><FastForward fill="currentColor" size={24} /></button>
+                <button className="control-btn" onClick={toggleMute} disabled={isCasting}>
+                  {isMuted ? <VolumeX size={24} /> : <Volume2 size={24} />}
+                </button>
+                <div className="time-display">
+                  {isCasting ? 'CASTING' : `${formatTime(currentTime)} / ${formatTime(duration)}`}
+                </div>
+              </div>
+              
+              <div className="controls-right">
+                <button 
+                  className={`control-btn cast-btn ${isCasting ? 'active-cast' : ''}`} 
+                  onClick={toggleCast}
+                  title="Play on Server Screen (Steam Link)"
+                >
+                  <Tv size={24} color={isCasting ? "var(--accent-color)" : "white"} />
+                </button>
+                <button className="control-btn" onClick={toggleSubtitles} title="Аудио и Субтитры" style={{marginLeft: '1rem'}}>
+                  <Settings size={24} color={showSettings ? "var(--accent-color)" : "white"} />
+                </button>
+                <button className="control-btn" onClick={onMinimize} title="Фоновый режим (Свернуть)" style={{marginLeft: '1rem'}}>
+                  <Minimize2 size={24} />
+                </button>
+                <button className="control-btn" onClick={toggleFullscreen} style={{marginLeft: '1rem'}}><Maximize size={24} /></button>
+              </div>
             </div>
           </div>
-        </div>
+        )}
       </div>
     </div>
   );
