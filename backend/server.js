@@ -478,18 +478,22 @@ app.get('/api/search_torrents', async (req, res) => {
     }
 });
 
-// API: Поиск аниме (AniLibria / AniList / Nyaa)
+// API: Поиск аниме (AniLibria / AniList / Shikimori / Nyaa)
 app.get('/api/anime/search', async (req, res) => {
     const q = req.query.q;
     const source = req.query.source || 'anilibria';
     if (!q) return res.json([]);
 
-    const anilistQuery = `{ Page(page:1,perPage:20){ media(search:${JSON.stringify(q)},type:ANIME,sort:POPULARITY_DESC){ id title{ romaji english native userPreferred } coverImage{ large } episodes averageScore description(asHtml:false) startDate{ year } format } } }`;
+    const norm = s => (s || '').toLowerCase().replace(/[^a-z0-9]/g, '');
+    const titlesOverlap = (a, b) => !!a && !!b && (a === b || a.includes(b) || b.includes(a));
+
+    const anilistQuery = `{ Page(page:1,perPage:30){ media(search:${JSON.stringify(q)},type:ANIME,sort:POPULARITY_DESC){ id title{ romaji english native userPreferred } coverImage{ large } episodes averageScore description(asHtml:false) startDate{ year } format } } }`;
 
     try {
         if (source === 'anilibria') {
-            // Параллельный поиск: AniLibria + AniList одновременно
-            const [anilibriaRes, anilistRes] = await Promise.allSettled([
+            // AniLibria больше не пополняется новыми релизами, поэтому по умолчанию
+            // сливаем её каталог (плеер/торренты) с AniList и Shikimori (охват) для поиска
+            const [anilibriaRes, anilistRes, shikimoriRes] = await Promise.allSettled([
                 axios.get(`https://anilibria.top/api/v1/app/search/releases?query=${encodeURIComponent(q)}`, {
                     headers: { 'User-Agent': 'Mozilla/5.0 (X11; Linux x86_64)' },
                     timeout: 6000
@@ -497,10 +501,13 @@ app.get('/api/anime/search', async (req, res) => {
                 axios.post('https://graphql.anilist.co', { query: anilistQuery }, {
                     headers: { 'Content-Type': 'application/json', 'Accept': 'application/json' },
                     timeout: 6000
+                }),
+                axios.get(`https://shikimori.one/api/animes?search=${encodeURIComponent(q)}&limit=20`, {
+                    headers: { 'User-Agent': 'Mozilla/5.0 (X11; Linux x86_64)' },
+                    timeout: 6000
                 })
             ]);
 
-            // Форматируем AniLibria результаты
             const anilibriaList = anilibriaRes.status === 'fulfilled'
                 ? (Array.isArray(anilibriaRes.value.data) ? anilibriaRes.value.data : (anilibriaRes.value.data?.data || []))
                 : [];
@@ -522,37 +529,51 @@ app.get('/api/anime/search', async (req, res) => {
                 };
             });
 
-            // Дополняем из AniList то, чего нет в AniLibria
+            // AniLibria первые (есть HLS/торренты), дальше дополняем тем, чего там нет
+            const combined = [...anilibriaFormatted];
+            const isDuplicate = enTitle => {
+                const nt = norm(enTitle);
+                return nt ? combined.some(a => titlesOverlap(norm(a.titleEn), nt)) : false;
+            };
+
             const anilistItems = anilistRes.status === 'fulfilled'
                 ? (anilistRes.value.data?.data?.Page?.media || [])
                 : [];
-
-            const anilistExtra = [];
             for (const item of anilistItems) {
                 const enTitle = item.title?.english || item.title?.romaji || '';
-                const norm = s => (s || '').toLowerCase().replace(/[^a-z0-9]/g, '');
-                const alreadyInAnilibria = anilibriaFormatted.some(a => {
-                    if (!a.titleEn || !enTitle) return false;
-                    return norm(a.titleEn) === norm(enTitle) || norm(a.titleEn).includes(norm(enTitle)) || norm(enTitle).includes(norm(a.titleEn));
+                if (isDuplicate(enTitle)) continue;
+                combined.push({
+                    id: item.id,
+                    source: 'anilist',
+                    title: item.title?.userPreferred || item.title?.romaji || '',
+                    titleEn: enTitle,
+                    poster: item.coverImage?.large || null,
+                    year: item.startDate?.year || '',
+                    episodesTotal: item.episodes || 0,
+                    type: item.format || 'TV',
+                    score: item.averageScore || 0,
+                    synopsis: item.description ? item.description.replace(/<[^>]+>/g, '') : ''
                 });
-                if (!alreadyInAnilibria) {
-                    anilistExtra.push({
-                        id: item.id,
-                        source: 'anilist',
-                        title: item.title?.userPreferred || item.title?.romaji || '',
-                        titleEn: item.title?.english || item.title?.romaji || '',
-                        poster: item.coverImage?.large || null,
-                        year: item.startDate?.year || '',
-                        episodesTotal: item.episodes || 0,
-                        type: item.format || 'TV',
-                        score: item.averageScore || 0,
-                        synopsis: item.description ? item.description.replace(/<[^>]+>/g, '') : ''
-                    });
-                }
             }
 
-            // AniLibria первые (есть HLS), дополнение из AniList — по популярности
-            const combined = [...anilibriaFormatted, ...anilistExtra];
+            const shikimoriItems = shikimoriRes.status === 'fulfilled' ? (shikimoriRes.value.data || []) : [];
+            for (const item of shikimoriItems) {
+                const enTitle = item.name || '';
+                if (isDuplicate(enTitle)) continue;
+                combined.push({
+                    id: item.id,
+                    source: 'shikimori',
+                    title: item.russian || item.name,
+                    titleEn: enTitle,
+                    poster: item.image?.original ? `https://shikimori.one${item.image.original}` : null,
+                    year: item.released_on ? item.released_on.split('-')[0] : (item.aired_on ? item.aired_on.split('-')[0] : ''),
+                    episodesTotal: item.episodes || 0,
+                    type: item.kind || 'anime',
+                    score: item.score || 0,
+                    synopsis: ''
+                });
+            }
+
             return res.json(combined);
 
         } else if (source === 'shikimori') {
