@@ -17,6 +17,17 @@ import('webtorrent').then(mod => {
     torrentClient = new mod.default();
 }).catch(err => console.error("Failed to load webtorrent", err));
 
+// webtorrent иногда роняет необработанное отклонение промиса из-за внутренней
+// гонки состояний при обрыве пира (Torrent._request/trySelectWire). В Node это
+// по умолчанию убивает весь процесс — то есть один битый торрент кладёт вообще
+// все стримы и подключения. Логируем и продолжаем работу вместо краша.
+process.on('unhandledRejection', (err) => {
+    console.error('Unhandled rejection (сервер продолжает работу):', err);
+});
+process.on('uncaughtException', (err) => {
+    console.error('Uncaught exception (сервер продолжает работу):', err);
+});
+
 app.use(cors());
 app.use(express.json());
 
