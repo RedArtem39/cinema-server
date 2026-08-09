@@ -478,36 +478,84 @@ app.get('/api/search_torrents', async (req, res) => {
     }
 });
 
-// API: Поиск аниме (AniLibria / Shikimori / Nyaa)
+// API: Поиск аниме (AniLibria / AniList / Nyaa)
 app.get('/api/anime/search', async (req, res) => {
     const q = req.query.q;
     const source = req.query.source || 'anilibria';
     if (!q) return res.json([]);
 
+    const anilistQuery = `{ Page(page:1,perPage:20){ media(search:${JSON.stringify(q)},type:ANIME,sort:POPULARITY_DESC){ id title{ romaji english native userPreferred } coverImage{ large } episodes averageScore description(asHtml:false) startDate{ year } format } } }`;
+
     try {
         if (source === 'anilibria') {
-            const response = await axios.get(`https://anilibria.top/api/v1/app/search/releases?query=${encodeURIComponent(q)}`, {
-                headers: { 'User-Agent': 'Mozilla/5.0 (X11; Linux x86_64)' }
-            });
-            const list = Array.isArray(response.data) ? response.data : (response.data.data || []);
-            const formatted = list.map(item => {
+            // Параллельный поиск: AniLibria + AniList одновременно
+            const [anilibriaRes, anilistRes] = await Promise.allSettled([
+                axios.get(`https://anilibria.top/api/v1/app/search/releases?query=${encodeURIComponent(q)}`, {
+                    headers: { 'User-Agent': 'Mozilla/5.0 (X11; Linux x86_64)' },
+                    timeout: 6000
+                }),
+                axios.post('https://graphql.anilist.co', { query: anilistQuery }, {
+                    headers: { 'Content-Type': 'application/json', 'Accept': 'application/json' },
+                    timeout: 6000
+                })
+            ]);
+
+            // Форматируем AniLibria результаты
+            const anilibriaList = anilibriaRes.status === 'fulfilled'
+                ? (Array.isArray(anilibriaRes.value.data) ? anilibriaRes.value.data : (anilibriaRes.value.data?.data || []))
+                : [];
+            const anilibriaFormatted = anilibriaList.map(item => {
                 let posterUrl = null;
                 if (item.poster?.optimized?.src) posterUrl = `https://anilibria.top${item.poster.optimized.src}`;
                 else if (item.poster?.src) posterUrl = `https://anilibria.top${item.poster.src}`;
-
                 return {
                     id: item.id,
                     source: 'anilibria',
                     title: item.name?.main || 'Без названия',
-                    titleEn: item.name?.english || '',
+                    titleEn: (item.name?.english || '').toLowerCase(),
                     poster: posterUrl,
                     year: item.year || '',
                     episodesTotal: item.episodes_total || 0,
                     type: item.type?.description || item.type?.value || 'ТВ',
-                    synopsis: item.description || ''
+                    synopsis: item.description || '',
+                    score: 0
                 };
             });
-            return res.json(formatted);
+
+            // Дополняем из AniList то, чего нет в AniLibria
+            const anilistItems = anilistRes.status === 'fulfilled'
+                ? (anilistRes.value.data?.data?.Page?.media || [])
+                : [];
+
+            const anilistExtra = [];
+            for (const item of anilistItems) {
+                const enTitle = (item.title?.english || item.title?.romaji || '').toLowerCase();
+                const alreadyInAnilibria = anilibriaFormatted.some(a => {
+                    if (!a.titleEn || !enTitle) return false;
+                    // нормализуем — убираем спецсимволы для сравнения
+                    const norm = s => s.replace(/[^a-z0-9]/g, '');
+                    return norm(a.titleEn) === norm(enTitle) || norm(a.titleEn).includes(norm(enTitle)) || norm(enTitle).includes(norm(a.titleEn));
+                });
+                if (!alreadyInAnilibria) {
+                    anilistExtra.push({
+                        id: item.id,
+                        source: 'anilist',
+                        title: item.title?.userPreferred || item.title?.romaji || '',
+                        titleEn: item.title?.english || item.title?.romaji || '',
+                        poster: item.coverImage?.large || null,
+                        year: item.startDate?.year || '',
+                        episodesTotal: item.episodes || 0,
+                        type: item.format || 'TV',
+                        score: item.averageScore || 0,
+                        synopsis: item.description ? item.description.replace(/<[^>]+>/g, '') : ''
+                    });
+                }
+            }
+
+            // AniLibria первые (есть HLS), дополнение из AniList — по популярности
+            const combined = [...anilibriaFormatted, ...anilistExtra];
+            return res.json(combined);
+
         } else if (source === 'shikimori') {
             const response = await axios.get(`https://shikimori.one/api/animes?search=${encodeURIComponent(q)}&limit=20`, {
                 headers: { 'User-Agent': 'Mozilla/5.0 (X11; Linux x86_64)' }
