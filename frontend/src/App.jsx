@@ -90,6 +90,33 @@ export default function App() {
       } finally {
         setLoadingDetail(false);
       }
+    } else if (item.source === 'anilist') {
+      // AniList не хранит видео — ищем такой же тайтл на AniLibria для серий/торрентов
+      setLoadingDetail(true);
+      try {
+        const searchTitle = item.titleEn || item.title;
+        const res = await fetch(`${API_BASE}/anime/search?q=${encodeURIComponent(searchTitle)}&source=anilibria`);
+        const results = await res.json();
+        const norm = s => (s || '').toLowerCase().replace(/[^a-z0-9]/g, '');
+        const target = norm(searchTitle);
+        const match = (Array.isArray(results) ? results : []).find(r => {
+          if (r.source !== 'anilibria') return false;
+          const rt = norm(r.titleEn);
+          return rt && target && (rt === target || rt.includes(target) || target.includes(rt));
+        });
+        if (match) {
+          const detailRes = await fetch(`${API_BASE}/anime/details/${match.id}`);
+          const data = await detailRes.json();
+          setAnimeDetail(data);
+          if (data.episodes && data.episodes.length > 0) {
+            setSelectedEpisodes(new Set(data.episodes.map(ep => ep.id)));
+          }
+        }
+      } catch (e) {
+        console.error(e);
+      } finally {
+        setLoadingDetail(false);
+      }
     }
   };
 
@@ -1078,7 +1105,7 @@ export default function App() {
                       ) : selectedAnime.magnet ? (
                         <div style={{ padding: '2rem', textAlign: 'center' }}>
                           <p style={{ fontSize: '1.1rem', marginBottom: '1.5rem', color: '#fff' }}>{selectedAnime.title}</p>
-                          <button 
+                          <button
                             className="btn"
                             onClick={() => handleDownloadAnimeTorrent(selectedAnime)}
                             style={{ padding: '1rem 2rem', fontSize: '1.1rem', background: 'var(--accent-color)', display: 'inline-flex', alignItems: 'center', gap: '10px' }}
@@ -1086,6 +1113,10 @@ export default function App() {
                             <DownloadCloud size={20} /> Скачать через Торрент
                           </button>
                         </div>
+                      ) : selectedAnime.source === 'anilist' ? (
+                        <p style={{ color: '#aaa', textAlign: 'center', padding: '2rem' }}>
+                          Не найдено на AniLibria — недоступно для скачивания.
+                        </p>
                       ) : null}
                     </div>
                   </div>

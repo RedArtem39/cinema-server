@@ -512,7 +512,7 @@ app.get('/api/anime/search', async (req, res) => {
                     id: item.id,
                     source: 'anilibria',
                     title: item.name?.main || 'Без названия',
-                    titleEn: (item.name?.english || '').toLowerCase(),
+                    titleEn: item.name?.english || '',
                     poster: posterUrl,
                     year: item.year || '',
                     episodesTotal: item.episodes_total || 0,
@@ -529,11 +529,10 @@ app.get('/api/anime/search', async (req, res) => {
 
             const anilistExtra = [];
             for (const item of anilistItems) {
-                const enTitle = (item.title?.english || item.title?.romaji || '').toLowerCase();
+                const enTitle = item.title?.english || item.title?.romaji || '';
+                const norm = s => (s || '').toLowerCase().replace(/[^a-z0-9]/g, '');
                 const alreadyInAnilibria = anilibriaFormatted.some(a => {
                     if (!a.titleEn || !enTitle) return false;
-                    // нормализуем — убираем спецсимволы для сравнения
-                    const norm = s => s.replace(/[^a-z0-9]/g, '');
                     return norm(a.titleEn) === norm(enTitle) || norm(a.titleEn).includes(norm(enTitle)) || norm(enTitle).includes(norm(a.titleEn));
                 });
                 if (!alreadyInAnilibria) {
