@@ -478,16 +478,36 @@ app.get('/api/search_torrents', async (req, res) => {
     }
 });
 
-// Пак всего сезона (batch/complete или диапазон серий "01-13") vs отдельная серия
-function isBatchTorrentTitle(title) {
-    if (/\b(batch|complete|vol(ume)?\.?\s?\d+)\b/i.test(title)) return true;
-    const m = title.match(/(?<!\d)(\d{2,3})\s*[-~]\s*(\d{2,3})(?!\d)/);
-    if (m) {
-        const a = parseInt(m[1], 10);
-        const b = parseInt(m[2], 10);
-        if (b > a) return true;
+function parseSizeToMiB(sizeStr) {
+    const m = (sizeStr || '').match(/([\d.]+)\s*(KiB|MiB|GiB|TiB)/i);
+    if (!m) return 0;
+    const val = parseFloat(m[1]);
+    switch (m[2].toLowerCase()) {
+        case 'tib': return val * 1024 * 1024;
+        case 'gib': return val * 1024;
+        case 'mib': return val;
+        case 'kib': return val / 1024;
+        default: return 0;
     }
-    return false;
+}
+
+// Пак всего сезона (batch/complete или диапазон серий "01-13") vs отдельная серия.
+// Размер обязателен к проверке — иначе левый мини-спин-офф на 130 МБ выигрывает
+// у настоящих серий по 500 МБ-1 ГБ только потому, что в названии есть диапазон.
+function isBatchTorrentTitle(title, sizeMiB) {
+    if (sizeMiB < 300) return false;
+
+    const rangeMatch = title.match(/(?<!\d)(\d{2,3})\s*[-~]\s*(\d{2,3})(?!\d)/);
+    if (rangeMatch) {
+        const a = parseInt(rangeMatch[1], 10);
+        const b = parseInt(rangeMatch[2], 10);
+        if (b > a) {
+            const avgPerEpisodeMiB = sizeMiB / (b - a + 1);
+            return avgPerEpisodeMiB >= 80;
+        }
+    }
+
+    return /\b(batch|complete|vol(ume)?\.?\s?\d+)\b/i.test(title);
 }
 
 // API: Поиск аниме (AniLibria / AniList / Shikimori / Nyaa)
@@ -622,14 +642,15 @@ app.get('/api/anime/search', async (req, res) => {
                     const infoHash = magnetMatch ? magnetMatch[1].trim() : '';
                     const magnet = infoHash ? `magnet:?xt=urn:btih:${infoHash}&tr=http://nyaa.tracker.wf:7777/announce` : (linkMatch ? linkMatch[1].trim() : '');
                     const title = titleMatch[1].trim().replace(/<!\[CDATA\[|\]\]>/g, '');
+                    const sizeStr = sizeMatch ? sizeMatch[1].trim() : 'Unknown';
                     items.push({
                         id: infoHash || title,
                         source: 'nyaa',
                         title,
                         magnet: magnet,
-                        size: sizeMatch ? sizeMatch[1].trim() : 'Unknown',
+                        size: sizeStr,
                         seeders: seedersMatch ? seedersMatch[1].trim() : '0',
-                        isBatch: isBatchTorrentTitle(title)
+                        isBatch: isBatchTorrentTitle(title, parseSizeToMiB(sizeStr))
                     });
                 }
             });
