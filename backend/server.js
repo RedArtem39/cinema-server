@@ -478,6 +478,18 @@ app.get('/api/search_torrents', async (req, res) => {
     }
 });
 
+// Пак всего сезона (batch/complete или диапазон серий "01-13") vs отдельная серия
+function isBatchTorrentTitle(title) {
+    if (/\b(batch|complete|vol(ume)?\.?\s?\d+)\b/i.test(title)) return true;
+    const m = title.match(/(?<!\d)(\d{2,3})\s*[-~]\s*(\d{2,3})(?!\d)/);
+    if (m) {
+        const a = parseInt(m[1], 10);
+        const b = parseInt(m[2], 10);
+        if (b > a) return true;
+    }
+    return false;
+}
+
 // API: Поиск аниме (AniLibria / AniList / Shikimori / Nyaa)
 app.get('/api/anime/search', async (req, res) => {
     const q = req.query.q;
@@ -609,17 +621,25 @@ app.get('/api/anime/search', async (req, res) => {
                 if (titleMatch) {
                     const infoHash = magnetMatch ? magnetMatch[1].trim() : '';
                     const magnet = infoHash ? `magnet:?xt=urn:btih:${infoHash}&tr=http://nyaa.tracker.wf:7777/announce` : (linkMatch ? linkMatch[1].trim() : '');
+                    const title = titleMatch[1].trim().replace(/<!\[CDATA\[|\]\]>/g, '');
                     items.push({
-                        id: infoHash || titleMatch[1],
+                        id: infoHash || title,
                         source: 'nyaa',
-                        title: titleMatch[1].trim().replace(/<!\[CDATA\[|\]\]>/g, ''),
+                        title,
                         magnet: magnet,
                         size: sizeMatch ? sizeMatch[1].trim() : 'Unknown',
-                        seeders: seedersMatch ? seedersMatch[1].trim() : '0'
+                        seeders: seedersMatch ? seedersMatch[1].trim() : '0',
+                        isBatch: isBatchTorrentTitle(title)
                     });
                 }
             });
-            return res.json(items.slice(0, 20));
+
+            // Паки всего сезона вперёд одиночных серий, внутри группы — по сидам.
+            // Если нашлись паки — отдаём только их, чтобы не заваливать список серия-за-серией
+            items.sort((a, b) => (b.isBatch - a.isBatch) || (parseInt(b.seeders, 10) - parseInt(a.seeders, 10)));
+            const batches = items.filter(i => i.isBatch);
+            const result = (batches.length > 0 ? batches : items).slice(0, 20).map(({ isBatch, ...rest }) => rest);
+            return res.json(result);
         }
     } catch (err) {
         console.error('Anime search error:', err.message);
