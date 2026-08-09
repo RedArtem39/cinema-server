@@ -435,7 +435,7 @@ app.post('/api/info', (req, res) => {
             
             let displayTitle = info.title;
             if (info.playlist_count) {
-                displayTitle = `📺 Плейлист: ${info.playlist_title || info.playlist} (${info.playlist_count} видео)`;
+                displayTitle = `Плейлист: ${info.playlist_title || info.playlist} (${info.playlist_count} видео)`;
             }
             
             const uniqueFormats = [];

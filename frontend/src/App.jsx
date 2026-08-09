@@ -1,5 +1,5 @@
 import { useState, useEffect, useRef } from 'react';
-import { Play, X, Film, DownloadCloud, Volume2, VolumeX, Maximize, Pause, FastForward, Rewind, Tv, Trash2, Sparkles, CheckCircle, Search, Subtitles, Minimize2, Settings, Folder, ArrowLeft, Share2, Link, Copy } from 'lucide-react';
+import { Play, X, Film, DownloadCloud, Volume2, VolumeX, Maximize, Pause, FastForward, Rewind, Tv, Trash2, Sparkles, CheckCircle, Search, Subtitles, Minimize2, Settings, Folder, ArrowLeft, Share2, Link, Copy, HardDrive, Users } from 'lucide-react';
 import { io } from 'socket.io-client';
 import './index.css';
 
@@ -745,9 +745,9 @@ export default function App() {
               <div 
                 className={`tab-btn ${activeTab === 'anime' ? 'active' : ''}`}
                 onClick={() => setActiveTab('anime')}
-                style={{cursor: 'pointer', fontWeight: activeTab === 'anime' ? 'bold' : 'normal', padding: '0.5rem 1rem', color: '#ff6b6b'}}
+                style={{cursor: 'pointer', fontWeight: activeTab === 'anime' ? 'bold' : 'normal', padding: '0.5rem 1rem', color: '#ff6b6b', display: 'flex', alignItems: 'center', gap: '6px'}}
               >
-                🎌 Поиск Аниме
+                <Film size={16} /> Аниме
               </div>
 
               <div 
@@ -776,7 +776,7 @@ export default function App() {
             <div style={{ display: 'flex', flexDirection: 'column', gap: '1.5rem', animation: 'fadeIn 0.4s ease', width: '100%' }}>
               <div style={{ background: 'rgba(20,20,25,0.75)', backdropFilter: 'blur(16px)', padding: '2rem', borderRadius: '24px', border: '1px solid rgba(255,255,255,0.08)' }}>
                 <h2 className="section-title" style={{ display: 'flex', alignItems: 'center', gap: '12px', fontSize: '2rem', margin: 0 }}>
-                  <span>🎌</span> Поиск и Скачивание Аниме
+                  <Film size={32} color="#ff6b6b" /> Поиск и Скачивание Аниме
                 </h2>
                 <p style={{ color: 'var(--text-secondary)', marginTop: '0.5rem', marginBottom: '1.5rem' }}>
                   Удобный поиск по AniLibria, Shikimori и Nyaa. Скачивание отдельных серий в 1080p/720p или всего сезона через Торрент.
@@ -879,8 +879,8 @@ export default function App() {
                         )}
                         {item.magnet && (
                           <div style={{ marginTop: 'auto', display: 'flex', justifyContent: 'space-between', alignItems: 'center', fontSize: '0.85rem', color: '#aaa' }}>
-                            <span>💾 {item.size}</span>
-                            <span style={{ color: '#4CAF50' }}>🌱 {item.seeders}</span>
+                            <span style={{ display: 'flex', alignItems: 'center', gap: '4px' }}><HardDrive size={13} /> {item.size}</span>
+                            <span style={{ color: '#4CAF50', display: 'flex', alignItems: 'center', gap: '4px' }}><Users size={13} /> {item.seeders}</span>
                           </div>
                         )}
                       </div>
@@ -943,15 +943,15 @@ export default function App() {
                       <div style={{ display: 'flex', borderBottom: '1px solid rgba(255,255,255,0.08)', background: '#12121b' }}>
                         <button 
                           onClick={() => setAnimeModalTab('episodes')}
-                          style={{ flex: 1, padding: '1rem', background: 'none', border: 'none', color: animeModalTab === 'episodes' ? 'var(--accent-color)' : '#888', borderBottom: animeModalTab === 'episodes' ? '3px solid var(--accent-color)' : 'none', fontWeight: 600, fontSize: '1rem', cursor: 'pointer' }}
+                          style={{ flex: 1, padding: '1rem', background: 'none', border: 'none', color: animeModalTab === 'episodes' ? 'var(--accent-color)' : '#888', borderBottom: animeModalTab === 'episodes' ? '3px solid var(--accent-color)' : 'none', fontWeight: 600, fontSize: '1rem', cursor: 'pointer', display: 'flex', alignItems: 'center', justifyContent: 'center', gap: '8px' }}
                         >
-                          📺 Серии ({animeDetail.episodes?.length || 0})
+                          <Tv size={17} /> Серии ({animeDetail.episodes?.length || 0})
                         </button>
                         <button 
                           onClick={() => setAnimeModalTab('torrents')}
-                          style={{ flex: 1, padding: '1rem', background: 'none', border: 'none', color: animeModalTab === 'torrents' ? 'var(--accent-color)' : '#888', borderBottom: animeModalTab === 'torrents' ? '3px solid var(--accent-color)' : 'none', fontWeight: 600, fontSize: '1rem', cursor: 'pointer' }}
+                          style={{ flex: 1, padding: '1rem', background: 'none', border: 'none', color: animeModalTab === 'torrents' ? 'var(--accent-color)' : '#888', borderBottom: animeModalTab === 'torrents' ? '3px solid var(--accent-color)' : 'none', fontWeight: 600, fontSize: '1rem', cursor: 'pointer', display: 'flex', alignItems: 'center', justifyContent: 'center', gap: '8px' }}
                         >
-                          🧲 Торренты ({animeDetail.torrents?.length || 0})
+                          <DownloadCloud size={17} /> Торренты ({animeDetail.torrents?.length || 0})
                         </button>
                       </div>
                     )}
@@ -1037,9 +1037,9 @@ export default function App() {
                             className="btn" 
                             disabled={selectedEpisodes.size === 0}
                             onClick={handleDownloadSelectedEpisodes}
-                            style={{ width: '100%', padding: '1rem', marginTop: '1rem', fontSize: '1.1rem', background: 'var(--accent-color)', fontWeight: 600 }}
+                            style={{ width: '100%', padding: '1rem', marginTop: '1rem', fontSize: '1.1rem', background: 'var(--accent-color)', fontWeight: 600, display: 'flex', alignItems: 'center', justifyContent: 'center', gap: '10px' }}
                           >
-                            🚀 Скачать выбранные серии ({selectedEpisodes.size})
+                            <DownloadCloud size={20} /> Скачать выбранные серии ({selectedEpisodes.size})
                           </button>
                         </div>
                       ) : animeDetail && animeModalTab === 'torrents' ? (
@@ -1059,17 +1059,17 @@ export default function App() {
                                   <span style={{ color: '#fff', fontWeight: 600, fontSize: '1.05rem' }}>{t.label}</span>
                                   <div style={{ display: 'flex', gap: '1rem', fontSize: '0.85rem', color: '#aaa' }}>
                                     <span style={{ background: '#333', padding: '2px 8px', borderRadius: '6px', color: '#ffca28' }}>{t.quality}</span>
-                                    <span>📦 {t.size}</span>
-                                    <span style={{ color: '#4CAF50' }}>🌱 {t.seeders} сидов</span>
+                                    <span style={{ display: 'flex', alignItems: 'center', gap: '4px' }}><HardDrive size={13} /> {t.size}</span>
+                                    <span style={{ color: '#4CAF50', display: 'flex', alignItems: 'center', gap: '4px' }}><Users size={13} /> {t.seeders} сидов</span>
                                   </div>
                                 </div>
 
                                 <button 
                                   className="btn"
                                   onClick={() => handleDownloadAnimeTorrent(t)}
-                                  style={{ padding: '0.6rem 1.2rem', fontSize: '0.9rem' }}
+                                  style={{ padding: '0.6rem 1.2rem', fontSize: '0.9rem', display: 'flex', alignItems: 'center', gap: '6px' }}
                                 >
-                                  🧲 Скачать
+                                  <DownloadCloud size={16} /> Скачать
                                 </button>
                               </div>
                             ))
@@ -1081,9 +1081,9 @@ export default function App() {
                           <button 
                             className="btn"
                             onClick={() => handleDownloadAnimeTorrent(selectedAnime)}
-                            style={{ padding: '1rem 2rem', fontSize: '1.1rem', background: 'var(--accent-color)' }}
+                            style={{ padding: '1rem 2rem', fontSize: '1.1rem', background: 'var(--accent-color)', display: 'inline-flex', alignItems: 'center', gap: '10px' }}
                           >
-                            🧲 Скачать через Торрент
+                            <DownloadCloud size={20} /> Скачать через Торрент
                           </button>
                         </div>
                       ) : null}
