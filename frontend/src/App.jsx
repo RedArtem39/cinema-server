@@ -42,6 +42,101 @@ export default function App() {
   const [fetchingInfo, setFetchingInfo] = useState(false);
   const [activeDownloads, setActiveDownloads] = useState([]);
 
+  // Anime Downloader State
+  const [animeSearchQuery, setAnimeSearchQuery] = useState('');
+  const [animeSource, setAnimeSource] = useState('anilibria');
+  const [animeResults, setAnimeResults] = useState([]);
+  const [animeSearching, setAnimeSearching] = useState(false);
+  const [selectedAnime, setSelectedAnime] = useState(null);
+  const [animeDetail, setAnimeDetail] = useState(null);
+  const [loadingDetail, setLoadingDetail] = useState(false);
+  const [selectedEpisodes, setSelectedEpisodes] = useState(new Set());
+  const [animeQuality, setAnimeQuality] = useState('1080p');
+  const [animeModalTab, setAnimeModalTab] = useState('episodes');
+
+  const searchAnime = async () => {
+    if (!animeSearchQuery.trim()) return;
+    setAnimeSearching(true);
+    setAnimeResults([]);
+    try {
+      const res = await fetch(`${API_BASE}/anime/search?q=${encodeURIComponent(animeSearchQuery)}&source=${animeSource}`);
+      const data = await res.json();
+      setAnimeResults(Array.isArray(data) ? data : []);
+    } catch (e) {
+      console.error(e);
+      alert('Ошибка при поиске аниме');
+    } finally {
+      setAnimeSearching(false);
+    }
+  };
+
+  const openAnimeDetail = async (item) => {
+    setSelectedAnime(item);
+    setAnimeDetail(null);
+    setSelectedEpisodes(new Set());
+    setAnimeModalTab('episodes');
+
+    if (item.source === 'anilibria') {
+      setLoadingDetail(true);
+      try {
+        const res = await fetch(`${API_BASE}/anime/details/${item.id}`);
+        const data = await res.json();
+        setAnimeDetail(data);
+        if (data.episodes && data.episodes.length > 0) {
+          setSelectedEpisodes(new Set(data.episodes.map(ep => ep.id)));
+        }
+      } catch (e) {
+        console.error(e);
+      } finally {
+        setLoadingDetail(false);
+      }
+    }
+  };
+
+  const handleDownloadSelectedEpisodes = async () => {
+    if (!animeDetail || selectedEpisodes.size === 0) return;
+    const epsToDownload = animeDetail.episodes.filter(ep => selectedEpisodes.has(ep.id));
+    try {
+      await fetch(`${API_BASE}/anime/download`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          title: animeDetail.title,
+          posterUrl: animeDetail.poster,
+          synopsis: animeDetail.synopsis,
+          episodes: epsToDownload,
+          quality: animeQuality
+        })
+      });
+      alert(`Загрузка ${epsToDownload.length} серий началась! Следите за прогрессом в Загрузках.`);
+      setSelectedAnime(null);
+    } catch (e) {
+      alert('Ошибка при отправке запроса на скачивание');
+    }
+  };
+
+  const handleDownloadAnimeTorrent = async (torrent) => {
+    if (!selectedAnime) return;
+    const targetMagnet = torrent?.magnet || selectedAnime.magnet;
+    if (!targetMagnet) return;
+    try {
+      await fetch(`${API_BASE}/anime/download`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          title: torrent?.label ? `${animeDetail?.title || selectedAnime.title} [${torrent.quality}]` : selectedAnime.title,
+          posterUrl: animeDetail?.poster || selectedAnime.poster,
+          synopsis: animeDetail?.synopsis || selectedAnime.synopsis,
+          magnet: targetMagnet
+        })
+      });
+      alert('Торрент аниме добавлен в загрузки!');
+      setSelectedAnime(null);
+    } catch (e) {
+      alert('Ошибка при скачивании торрента');
+    }
+  };
+
   // Mouse spotlight
   const [mousePos, setMousePos] = useState({ x: 50, y: 50 });
 
@@ -648,6 +743,14 @@ export default function App() {
               </div>
 
               <div 
+                className={`tab-btn ${activeTab === 'anime' ? 'active' : ''}`}
+                onClick={() => setActiveTab('anime')}
+                style={{cursor: 'pointer', fontWeight: activeTab === 'anime' ? 'bold' : 'normal', padding: '0.5rem 1rem', color: '#ff6b6b'}}
+              >
+                🎌 Поиск Аниме
+              </div>
+
+              <div 
                   className={`tab-btn hide-on-mobile ${activeTab === 'steam' ? 'active' : ''}`}
                   onClick={() => setActiveTab('steam')}
                 style={{cursor: 'pointer', fontWeight: activeTab === 'steam' ? 'bold' : 'normal', padding: '0.5rem 1rem', color: '#66c0f4'}}
@@ -669,6 +772,327 @@ export default function App() {
 
         <main className="main-content">
 
+          {activeTab === 'anime' && (
+            <div style={{ display: 'flex', flexDirection: 'column', gap: '1.5rem', animation: 'fadeIn 0.4s ease', width: '100%' }}>
+              <div style={{ background: 'rgba(20,20,25,0.75)', backdropFilter: 'blur(16px)', padding: '2rem', borderRadius: '24px', border: '1px solid rgba(255,255,255,0.08)' }}>
+                <h2 className="section-title" style={{ display: 'flex', alignItems: 'center', gap: '12px', fontSize: '2rem', margin: 0 }}>
+                  <span>🎌</span> Поиск и Скачивание Аниме
+                </h2>
+                <p style={{ color: 'var(--text-secondary)', marginTop: '0.5rem', marginBottom: '1.5rem' }}>
+                  Удобный поиск по AniLibria, Shikimori и Nyaa. Скачивание отдельных серий в 1080p/720p или всего сезона через Торрент.
+                </p>
+
+                <div style={{ display: 'flex', gap: '1rem', flexWrap: 'wrap', marginBottom: '1rem' }}>
+                  <input 
+                    type="text"
+                    className="url-input"
+                    placeholder="Введите название аниме (например: Магическая битва, Наруто, Клинок...)"
+                    value={animeSearchQuery}
+                    onChange={e => setAnimeSearchQuery(e.target.value)}
+                    onKeyDown={e => e.key === 'Enter' && searchAnime()}
+                    style={{ flex: 1, minWidth: '280px' }}
+                  />
+
+                  <select 
+                    value={animeSource} 
+                    onChange={e => setAnimeSource(e.target.value)}
+                    style={{ background: '#1a1a24', color: '#fff', border: '1px solid #333', borderRadius: '12px', padding: '0 1rem', fontSize: '0.95rem', cursor: 'pointer' }}
+                  >
+                    <option value="anilibria">AniLibria (Озвучка + Серии)</option>
+                    <option value="shikimori">Shikimori (Каталог)</option>
+                    <option value="nyaa">Nyaa.si (Японский/Субтитры Торренты)</option>
+                  </select>
+
+                  <button className="btn" onClick={searchAnime} disabled={animeSearching} style={{ padding: '0 2rem' }}>
+                    <Search size={18} /> {animeSearching ? 'Поиск...' : 'Найти'}
+                  </button>
+                </div>
+
+                {/* Quick Search tags */}
+                <div style={{ display: 'flex', gap: '0.5rem', flexWrap: 'wrap', alignItems: 'center' }}>
+                  <span style={{ fontSize: '0.85rem', color: '#888' }}>Популярное:</span>
+                  {['Магическая битва', 'Соло Левелинг', 'Клинок рассекающий демонов', 'Атака титанов', 'Человек-бензопила', 'Наруто'].map(tag => (
+                    <span 
+                      key={tag} 
+                      onClick={() => { setAnimeSearchQuery(tag); }} 
+                      style={{ background: 'rgba(255,255,255,0.06)', padding: '4px 12px', borderRadius: '20px', fontSize: '0.85rem', cursor: 'pointer', border: '1px solid rgba(255,255,255,0.1)', transition: 'all 0.2s' }}
+                      onMouseOver={e => e.currentTarget.style.borderColor = 'var(--accent-color)'}
+                      onMouseOut={e => e.currentTarget.style.borderColor = 'rgba(255,255,255,0.1)'}
+                    >
+                      {tag}
+                    </span>
+                  ))}
+                </div>
+              </div>
+
+              {/* Search Results Grid */}
+              {animeResults.length > 0 && (
+                <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(220px, 1fr))', gap: '1.5rem', marginTop: '1rem' }}>
+                  {animeResults.map(item => (
+                    <div 
+                      key={item.id}
+                      onClick={() => openAnimeDetail(item)}
+                      style={{
+                        background: '#16161e', borderRadius: '16px', overflow: 'hidden', cursor: 'pointer',
+                        border: '1px solid rgba(255,255,255,0.08)', transition: 'all 0.3s cubic-bezier(0.2, 0, 0, 1)',
+                        display: 'flex', flexDirection: 'column'
+                      }}
+                      onMouseOver={e => {
+                        e.currentTarget.style.transform = 'translateY(-6px)';
+                        e.currentTarget.style.borderColor = 'rgba(255,255,255,0.3)';
+                        e.currentTarget.style.boxShadow = '0 12px 30px rgba(0,0,0,0.5)';
+                      }}
+                      onMouseOut={e => {
+                        e.currentTarget.style.transform = 'translateY(0)';
+                        e.currentTarget.style.borderColor = 'rgba(255,255,255,0.08)';
+                        e.currentTarget.style.boxShadow = 'none';
+                      }}
+                    >
+                      {item.poster ? (
+                        <div style={{ height: '310px', overflow: 'hidden', position: 'relative' }}>
+                          <img src={item.poster} alt={item.title} style={{ width: '100%', height: '100%', objectFit: 'cover' }} />
+                          {item.year && (
+                            <span style={{ position: 'absolute', top: '10px', right: '10px', background: 'rgba(0,0,0,0.75)', backdropFilter: 'blur(8px)', color: '#fff', padding: '4px 10px', borderRadius: '12px', fontSize: '0.8rem', fontWeight: 600 }}>
+                              {item.year}
+                            </span>
+                          )}
+                          {item.episodesTotal > 0 && (
+                            <span style={{ position: 'absolute', bottom: '10px', left: '10px', background: 'rgba(229, 9, 20, 0.85)', backdropFilter: 'blur(8px)', color: '#fff', padding: '4px 10px', borderRadius: '12px', fontSize: '0.8rem', fontWeight: 600 }}>
+                              {item.episodesTotal} серий
+                            </span>
+                          )}
+                        </div>
+                      ) : (
+                        <div style={{ height: '310px', background: '#222', display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
+                          <Film size={40} color="#666" />
+                        </div>
+                      )}
+
+                      <div style={{ padding: '1rem', display: 'flex', flexDirection: 'column', gap: '0.4rem', flex: 1 }}>
+                        <h3 style={{ margin: 0, fontSize: '1.05rem', fontWeight: 600, color: '#fff', lineClamp: 2, WebkitLineClamp: 2, display: '-webkit-box', WebkitBoxOrient: 'vertical', overflow: 'hidden' }}>
+                          {item.title}
+                        </h3>
+                        {item.titleEn && (
+                          <p style={{ margin: 0, fontSize: '0.85rem', color: '#888', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
+                            {item.titleEn}
+                          </p>
+                        )}
+                        {item.magnet && (
+                          <div style={{ marginTop: 'auto', display: 'flex', justifyContent: 'space-between', alignItems: 'center', fontSize: '0.85rem', color: '#aaa' }}>
+                            <span>💾 {item.size}</span>
+                            <span style={{ color: '#4CAF50' }}>🌱 {item.seeders}</span>
+                          </div>
+                        )}
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
+
+              {/* Detail Modal */}
+              {selectedAnime && (
+                <div 
+                  style={{
+                    position: 'fixed', inset: 0, background: 'rgba(0,0,0,0.85)', backdropFilter: 'blur(16px)',
+                    zIndex: 999, display: 'flex', alignItems: 'center', justifyContent: 'center', padding: '2rem'
+                  }}
+                  onClick={() => setSelectedAnime(null)}
+                >
+                  <div 
+                    style={{
+                      background: '#161622', borderRadius: '24px', width: '100%', maxWidth: '900px', maxHeight: '90vh',
+                      overflow: 'hidden', border: '1px solid rgba(255,255,255,0.15)', display: 'flex', flexDirection: 'column',
+                      position: 'relative', boxShadow: '0 25px 60px rgba(0,0,0,0.8)'
+                    }}
+                    onClick={e => e.stopPropagation()}
+                  >
+                    {/* Close button */}
+                    <button 
+                      onClick={() => setSelectedAnime(null)}
+                      style={{ position: 'absolute', top: '16px', right: '16px', background: 'rgba(255,255,255,0.1)', border: 'none', color: '#fff', borderRadius: '50%', width: '38px', height: '38px', display: 'flex', alignItems: 'center', justifyContent: 'center', cursor: 'pointer', zIndex: 10 }}
+                    >
+                      <X size={20} />
+                    </button>
+
+                    {/* Header Banner */}
+                    <div style={{ display: 'flex', gap: '1.5rem', padding: '2rem', background: 'linear-gradient(180deg, rgba(30,30,45,0.9) 0%, rgba(22,22,34,1) 100%)', borderBottom: '1px solid rgba(255,255,255,0.08)' }}>
+                      {selectedAnime.poster && (
+                        <img src={selectedAnime.poster} alt={selectedAnime.title} style={{ width: '140px', height: '210px', borderRadius: '16px', objectFit: 'cover', flexShrink: 0, boxShadow: '0 8px 24px rgba(0,0,0,0.5)' }} />
+                      )}
+                      <div style={{ display: 'flex', flexDirection: 'column', gap: '0.6rem', flex: 1, overflow: 'hidden' }}>
+                        <h2 style={{ margin: 0, fontSize: '1.8rem', color: '#fff' }}>{selectedAnime.title}</h2>
+                        {selectedAnime.titleEn && <p style={{ margin: 0, color: '#aaa', fontSize: '1rem' }}>{selectedAnime.titleEn}</p>}
+                        
+                        {animeDetail && (
+                          <div style={{ display: 'flex', gap: '0.5rem', flexWrap: 'wrap', margin: '0.4rem 0' }}>
+                            {animeDetail.year && <span style={{ background: 'rgba(255,255,255,0.1)', padding: '4px 10px', borderRadius: '12px', fontSize: '0.85rem' }}>{animeDetail.year}</span>}
+                            {animeDetail.genres?.map(g => (
+                              <span key={g} style={{ background: 'rgba(229, 9, 20, 0.2)', color: '#ff6b6b', border: '1px solid rgba(229, 9, 20, 0.3)', padding: '4px 10px', borderRadius: '12px', fontSize: '0.85rem' }}>{g}</span>
+                            ))}
+                          </div>
+                        )}
+
+                        <p style={{ margin: 0, fontSize: '0.9rem', color: '#ccc', maxHeight: '80px', overflowY: 'auto', lineHeight: 1.4 }}>
+                          {animeDetail?.synopsis || selectedAnime.synopsis || 'Описание отсутствует.'}
+                        </p>
+                      </div>
+                    </div>
+
+                    {/* Modal Tabs Header */}
+                    {animeDetail && (
+                      <div style={{ display: 'flex', borderBottom: '1px solid rgba(255,255,255,0.08)', background: '#12121b' }}>
+                        <button 
+                          onClick={() => setAnimeModalTab('episodes')}
+                          style={{ flex: 1, padding: '1rem', background: 'none', border: 'none', color: animeModalTab === 'episodes' ? 'var(--accent-color)' : '#888', borderBottom: animeModalTab === 'episodes' ? '3px solid var(--accent-color)' : 'none', fontWeight: 600, fontSize: '1rem', cursor: 'pointer' }}
+                        >
+                          📺 Серии ({animeDetail.episodes?.length || 0})
+                        </button>
+                        <button 
+                          onClick={() => setAnimeModalTab('torrents')}
+                          style={{ flex: 1, padding: '1rem', background: 'none', border: 'none', color: animeModalTab === 'torrents' ? 'var(--accent-color)' : '#888', borderBottom: animeModalTab === 'torrents' ? '3px solid var(--accent-color)' : 'none', fontWeight: 600, fontSize: '1rem', cursor: 'pointer' }}
+                        >
+                          🧲 Торренты ({animeDetail.torrents?.length || 0})
+                        </button>
+                      </div>
+                    )}
+
+                    {/* Modal Body */}
+                    <div style={{ padding: '1.5rem', overflowY: 'auto', flex: 1 }}>
+                      {loadingDetail ? (
+                        <div style={{ padding: '3rem', textAlign: 'center', color: '#aaa' }}>
+                          <div className="spinner" style={{ margin: '0 auto 1rem' }}></div>
+                          Загрузка информации о сериях и качестве...
+                        </div>
+                      ) : animeDetail && animeModalTab === 'episodes' ? (
+                        <div style={{ display: 'flex', flexDirection: 'column', gap: '1rem' }}>
+                          {/* Controls toolbar */}
+                          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '1rem', background: 'rgba(255,255,255,0.04)', padding: '1rem', borderRadius: '16px' }}>
+                            <div style={{ display: 'flex', gap: '0.5rem' }}>
+                              <button 
+                                className="btn" 
+                                style={{ padding: '0.4rem 0.8rem', fontSize: '0.85rem' }}
+                                onClick={() => setSelectedEpisodes(new Set(animeDetail.episodes.map(e => e.id)))}
+                              >
+                                Выбрать все
+                              </button>
+                              <button 
+                                className="btn" 
+                                style={{ padding: '0.4rem 0.8rem', fontSize: '0.85rem', background: '#333' }}
+                                onClick={() => setSelectedEpisodes(new Set())}
+                              >
+                                Снять выбор
+                              </button>
+                            </div>
+
+                            <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
+                              <span style={{ fontSize: '0.9rem', color: '#aaa' }}>Качество:</span>
+                              <select 
+                                value={animeQuality} 
+                                onChange={e => setAnimeQuality(e.target.value)}
+                                style={{ background: '#222', color: '#fff', border: '1px solid #444', padding: '0.4rem 0.8rem', borderRadius: '8px', cursor: 'pointer' }}
+                              >
+                                <option value="1080p">1080p (Full HD)</option>
+                                <option value="720p">720p (HD)</option>
+                                <option value="480p">480p (SD)</option>
+                              </select>
+                            </div>
+                          </div>
+
+                          {/* Episodes List */}
+                          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(240px, 1fr))', gap: '0.8rem', maxHeight: '350px', overflowY: 'auto', paddingRight: '6px' }}>
+                            {animeDetail.episodes.map(ep => {
+                              const isChecked = selectedEpisodes.has(ep.id);
+                              return (
+                                <div 
+                                  key={ep.id}
+                                  onClick={() => {
+                                    const next = new Set(selectedEpisodes);
+                                    if (isChecked) next.delete(ep.id);
+                                    else next.add(ep.id);
+                                    setSelectedEpisodes(next);
+                                  }}
+                                  style={{
+                                    display: 'flex', alignItems: 'center', gap: '10px', padding: '0.8rem 1rem',
+                                    background: isChecked ? 'rgba(229, 9, 20, 0.15)' : 'rgba(255,255,255,0.04)',
+                                    border: isChecked ? '1px solid rgba(229, 9, 20, 0.5)' : '1px solid transparent',
+                                    borderRadius: '12px', cursor: 'pointer', transition: 'all 0.2s'
+                                  }}
+                                >
+                                  <input 
+                                    type="checkbox" 
+                                    checked={isChecked} 
+                                    onChange={() => {}} 
+                                    style={{ cursor: 'pointer', width: '18px', height: '18px', accentColor: 'var(--accent-color)' }}
+                                  />
+                                  <span style={{ fontSize: '0.95rem', color: '#fff', fontWeight: isChecked ? 600 : 400 }}>
+                                    {ep.name}
+                                  </span>
+                                </div>
+                              );
+                            })}
+                          </div>
+
+                          {/* Download Button */}
+                          <button 
+                            className="btn" 
+                            disabled={selectedEpisodes.size === 0}
+                            onClick={handleDownloadSelectedEpisodes}
+                            style={{ width: '100%', padding: '1rem', marginTop: '1rem', fontSize: '1.1rem', background: 'var(--accent-color)', fontWeight: 600 }}
+                          >
+                            🚀 Скачать выбранные серии ({selectedEpisodes.size})
+                          </button>
+                        </div>
+                      ) : animeDetail && animeModalTab === 'torrents' ? (
+                        <div style={{ display: 'flex', flexDirection: 'column', gap: '1rem' }}>
+                          {animeDetail.torrents.length === 0 ? (
+                            <p style={{ color: '#aaa', textAlign: 'center' }}>Торренты не найдены.</p>
+                          ) : (
+                            animeDetail.torrents.map(t => (
+                              <div 
+                                key={t.id}
+                                style={{
+                                  display: 'flex', justifyContent: 'space-between', alignItems: 'center', padding: '1.2rem',
+                                  background: 'rgba(255,255,255,0.04)', borderRadius: '16px', border: '1px solid rgba(255,255,255,0.08)'
+                                }}
+                              >
+                                <div style={{ display: 'flex', flexDirection: 'column', gap: '0.3rem' }}>
+                                  <span style={{ color: '#fff', fontWeight: 600, fontSize: '1.05rem' }}>{t.label}</span>
+                                  <div style={{ display: 'flex', gap: '1rem', fontSize: '0.85rem', color: '#aaa' }}>
+                                    <span style={{ background: '#333', padding: '2px 8px', borderRadius: '6px', color: '#ffca28' }}>{t.quality}</span>
+                                    <span>📦 {t.size}</span>
+                                    <span style={{ color: '#4CAF50' }}>🌱 {t.seeders} сидов</span>
+                                  </div>
+                                </div>
+
+                                <button 
+                                  className="btn"
+                                  onClick={() => handleDownloadAnimeTorrent(t)}
+                                  style={{ padding: '0.6rem 1.2rem', fontSize: '0.9rem' }}
+                                >
+                                  🧲 Скачать
+                                </button>
+                              </div>
+                            ))
+                          )}
+                        </div>
+                      ) : selectedAnime.magnet ? (
+                        <div style={{ padding: '2rem', textAlign: 'center' }}>
+                          <p style={{ fontSize: '1.1rem', marginBottom: '1.5rem', color: '#fff' }}>{selectedAnime.title}</p>
+                          <button 
+                            className="btn"
+                            onClick={() => handleDownloadAnimeTorrent(selectedAnime)}
+                            style={{ padding: '1rem 2rem', fontSize: '1.1rem', background: 'var(--accent-color)' }}
+                          >
+                            🧲 Скачать через Торрент
+                          </button>
+                        </div>
+                      ) : null}
+                    </div>
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
 
           {activeTab === 'steam' && (
             <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', marginTop: '2rem', animation: 'fadeIn 0.5s ease', width: '100%' }}>

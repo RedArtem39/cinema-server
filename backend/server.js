@@ -1,5 +1,6 @@
 const express = require('express');
 const cors = require('cors');
+const axios = require('axios');
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
@@ -101,12 +102,26 @@ app.get('/api/movies', (req, res) => {
         files.forEach(dirent => {
             const file = dirent.name;
             if (dirent.isDirectory()) {
+                const folderDirPath = path.join(dirPath, file);
+                let coverUrl = 'folder_icon';
+                const folderPrefix = folder ? `${folder}/${file}` : file;
+
+                if (fs.existsSync(path.join(folderDirPath, 'poster.jpg'))) {
+                    coverUrl = `http://${req.hostname}:5000/api/static/${encodeURIComponent(folderPrefix + '/poster.jpg')}`;
+                } else if (fs.existsSync(path.join(folderDirPath, 'poster.webp'))) {
+                    coverUrl = `http://${req.hostname}:5000/api/static/${encodeURIComponent(folderPrefix + '/poster.webp')}`;
+                } else if (fs.existsSync(path.join(folderDirPath, 'cover.jpg'))) {
+                    coverUrl = `http://${req.hostname}:5000/api/static/${encodeURIComponent(folderPrefix + '/cover.jpg')}`;
+                } else if (fs.existsSync(path.join(folderDirPath, 'cover.webp'))) {
+                    coverUrl = `http://${req.hostname}:5000/api/static/${encodeURIComponent(folderPrefix + '/cover.webp')}`;
+                }
+
                 items.push({
                     type: 'folder',
                     id: file,
                     title: file,
                     filename: file,
-                    poster: 'folder_icon'
+                    poster: coverUrl
                 });
             } else if (file.endsWith('.mp4') || file.endsWith('.mkv') || file.endsWith('.webm')) {
                 const title = file.replace(/\.[^/.]+$/, "");
@@ -461,6 +476,288 @@ app.get('/api/search_torrents', async (req, res) => {
         console.error('Torrent search error:', err.message);
         res.status(500).json({ error: 'Search failed' });
     }
+});
+
+// API: Поиск аниме (AniLibria / Shikimori / Nyaa)
+app.get('/api/anime/search', async (req, res) => {
+    const q = req.query.q;
+    const source = req.query.source || 'anilibria';
+    if (!q) return res.json([]);
+
+    try {
+        if (source === 'anilibria') {
+            const response = await axios.get(`https://anilibria.top/api/v1/app/search/releases?query=${encodeURIComponent(q)}`, {
+                headers: { 'User-Agent': 'Mozilla/5.0 (X11; Linux x86_64)' }
+            });
+            const list = Array.isArray(response.data) ? response.data : (response.data.data || []);
+            const formatted = list.map(item => {
+                let posterUrl = null;
+                if (item.poster?.optimized?.src) posterUrl = `https://anilibria.top${item.poster.optimized.src}`;
+                else if (item.poster?.src) posterUrl = `https://anilibria.top${item.poster.src}`;
+
+                return {
+                    id: item.id,
+                    source: 'anilibria',
+                    title: item.name?.main || 'Без названия',
+                    titleEn: item.name?.english || '',
+                    poster: posterUrl,
+                    year: item.year || '',
+                    episodesTotal: item.episodes_total || 0,
+                    type: item.type?.description || item.type?.value || 'ТВ',
+                    synopsis: item.description || ''
+                };
+            });
+            return res.json(formatted);
+        } else if (source === 'shikimori') {
+            const response = await axios.get(`https://shikimori.one/api/animes?search=${encodeURIComponent(q)}&limit=20`, {
+                headers: { 'User-Agent': 'Mozilla/5.0 (X11; Linux x86_64)' }
+            });
+            const list = response.data || [];
+            const formatted = list.map(item => ({
+                id: item.id,
+                source: 'shikimori',
+                title: item.russian || item.name,
+                titleEn: item.name,
+                poster: item.image?.original ? `https://shikimori.one${item.image.original}` : null,
+                year: item.released_on ? item.released_on.split('-')[0] : (item.aired_on ? item.aired_on.split('-')[0] : ''),
+                episodesTotal: item.episodes || 0,
+                type: item.kind || 'anime',
+                score: item.score || 0,
+                synopsis: ''
+            }));
+            return res.json(formatted);
+        } else if (source === 'nyaa') {
+            const response = await axios.get(`https://nyaa.si/?page=rss&q=${encodeURIComponent(q)}`);
+            const xmlText = response.data;
+            const items = [];
+            const itemMatches = xmlText.match(/<item>[\s\S]*?<\/item>/g) || [];
+            itemMatches.forEach(itemStr => {
+                const titleMatch = itemStr.match(/<title>([\s\S]*?)<\/title>/);
+                const linkMatch = itemStr.match(/<link>([\s\S]*?)<\/link>/);
+                const magnetMatch = itemStr.match(/<nyaa:infoHash>([\s\S]*?)<\/nyaa:infoHash>/);
+                const sizeMatch = itemStr.match(/<nyaa:size>([\s\S]*?)<\/nyaa:size>/);
+                const seedersMatch = itemStr.match(/<nyaa:seeders>([\s\S]*?)<\/nyaa:seeders>/);
+
+                if (titleMatch) {
+                    const infoHash = magnetMatch ? magnetMatch[1].trim() : '';
+                    const magnet = infoHash ? `magnet:?xt=urn:btih:${infoHash}&tr=http://nyaa.tracker.wf:7777/announce` : (linkMatch ? linkMatch[1].trim() : '');
+                    items.push({
+                        id: infoHash || titleMatch[1],
+                        source: 'nyaa',
+                        title: titleMatch[1].trim().replace(/<!\[CDATA\[|\]\]>/g, ''),
+                        magnet: magnet,
+                        size: sizeMatch ? sizeMatch[1].trim() : 'Unknown',
+                        seeders: seedersMatch ? seedersMatch[1].trim() : '0'
+                    });
+                }
+            });
+            return res.json(items.slice(0, 20));
+        }
+    } catch (err) {
+        console.error('Anime search error:', err.message);
+        res.status(500).json({ error: 'Search failed' });
+    }
+});
+
+// API: Детали аниме и серии (AniLibria)
+app.get('/api/anime/details/:id', async (req, res) => {
+    try {
+        const id = req.params.id;
+        const response = await axios.get(`https://anilibria.top/api/v1/anime/releases/${id}`, {
+            headers: { 'User-Agent': 'Mozilla/5.0 (X11; Linux x86_64)' }
+        });
+        const data = response.data;
+
+        let posterUrl = null;
+        if (data.poster?.optimized?.src) posterUrl = `https://anilibria.top${data.poster.optimized.src}`;
+        else if (data.poster?.src) posterUrl = `https://anilibria.top${data.poster.src}`;
+
+        const episodes = (data.episodes || []).map(ep => ({
+            id: ep.id,
+            ordinal: ep.ordinal,
+            name: ep.name ? `Серия ${ep.ordinal}: ${ep.name}` : `Серия ${ep.ordinal}`,
+            hls_1080: ep.hls_1080,
+            hls_720: ep.hls_720,
+            hls_480: ep.hls_480,
+            duration: ep.duration
+        }));
+
+        const torrents = (data.torrents || []).map(t => ({
+            id: t.id,
+            label: t.label || t.filename || 'Торрент',
+            quality: t.quality?.description || t.quality?.value || 'WEBRip',
+            size: t.size ? (t.size / 1024 / 1024 / 1024).toFixed(2) + ' GB' : 'Неизвестно',
+            seeders: t.seeders || 0,
+            magnet: t.magnet,
+            url: t.url ? `https://anilibria.top${t.url}` : null
+        }));
+
+        const genres = (data.genres || []).map(g => g.name || g.name_ru || g);
+
+        res.json({
+            id: data.id,
+            title: data.name?.main || 'Без названия',
+            titleEn: data.name?.english || '',
+            poster: posterUrl,
+            year: data.year,
+            genres: genres,
+            synopsis: data.description || '',
+            episodesTotal: data.episodes_total || episodes.length,
+            episodes,
+            torrents
+        });
+    } catch (err) {
+        console.error('Fetch anime details error:', err.message);
+        res.status(500).json({ error: 'Failed to fetch release details' });
+    }
+});
+
+// API: Запуск скачивания аниме (серии или торрент)
+app.post('/api/anime/download', async (req, res) => {
+    const { title, posterUrl, synopsis, episodes, magnet, quality } = req.body;
+    if (!title) return res.status(400).json({ error: 'Anime title required' });
+
+    const folderName = title.replace(/[/\\?%*:|"<>]/g, '').trim();
+    const targetDir = path.join(MOVIES_DIR, folderName);
+
+    if (!fs.existsSync(targetDir)) fs.mkdirSync(targetDir, { recursive: true });
+
+    const infoData = {
+        title: title,
+        description: synopsis || '',
+        uploader: 'AniLibria (Аниме)'
+    };
+    fs.writeFileSync(path.join(targetDir, 'info.json'), JSON.stringify(infoData, null, 2));
+    fs.writeFileSync(path.join(MOVIES_DIR, `${folderName}.info.json`), JSON.stringify(infoData, null, 2));
+
+    if (posterUrl) {
+        axios.get(posterUrl, { responseType: 'arraybuffer' }).then(imgRes => {
+            const ext = posterUrl.includes('.webp') ? 'webp' : 'jpg';
+            fs.writeFileSync(path.join(targetDir, `poster.${ext}`), Buffer.from(imgRes.data));
+            fs.writeFileSync(path.join(MOVIES_DIR, `${folderName}.${ext}`), Buffer.from(imgRes.data));
+        }).catch(err => console.error('Failed to download anime poster:', err.message));
+    }
+
+    if (magnet) {
+        const downloadId = 'anime_' + Date.now();
+        torrentClient.add(magnet, { path: targetDir }, (torrent) => {
+            torrent.on('done', () => {
+                delete activeDownloads[downloadId];
+                broadcastDownloads();
+                broadcastMovies();
+            });
+            torrent.on('error', () => {
+                delete activeDownloads[downloadId];
+                broadcastDownloads();
+            });
+        });
+
+        const updateInterval = setInterval(() => {
+            const t = torrentClient.get(magnet);
+            if (t && activeDownloads[downloadId]) {
+                activeDownloads[downloadId].progress = (t.progress * 100).toFixed(1) + '%';
+                activeDownloads[downloadId].speed = (t.downloadSpeed / 1024 / 1024).toFixed(1) + ' MB/s';
+                broadcastDownloads();
+            } else {
+                clearInterval(updateInterval);
+            }
+        }, 1000);
+
+        activeDownloads[downloadId] = {
+            id: downloadId,
+            url: magnet,
+            title: `Аниме: ${title} (Торрент)`,
+            type: 'torrent',
+            progress: '0%',
+            speed: '0 MB/s',
+            process: {
+                kill: () => {
+                    const t = torrentClient.get(magnet);
+                    if (t) t.destroy();
+                    clearInterval(updateInterval);
+                }
+            }
+        };
+
+        broadcastDownloads();
+        return res.json({ status: 'started', downloadId });
+    }
+
+    if (episodes && Array.isArray(episodes) && episodes.length > 0) {
+        const downloadId = 'anime_ep_' + Date.now();
+        const total = episodes.length;
+
+        activeDownloads[downloadId] = {
+            id: downloadId,
+            url: title,
+            title: `Аниме: ${title} (${total} серий)`,
+            type: 'hls_batch',
+            progress: `0/${total} (0%)`,
+            speed: '0 MB/s',
+            cancelled: false,
+            process: {
+                kill: () => {
+                    if (activeDownloads[downloadId]) {
+                        activeDownloads[downloadId].cancelled = true;
+                        if (activeDownloads[downloadId].currentProc) {
+                            try { activeDownloads[downloadId].currentProc.kill(); } catch (e) {}
+                        }
+                    }
+                }
+            }
+        };
+        broadcastDownloads();
+
+        (async () => {
+            for (let i = 0; i < episodes.length; i++) {
+                if (!activeDownloads[downloadId] || activeDownloads[downloadId].cancelled) break;
+
+                const ep = episodes[i];
+                const streamUrl = (quality === '1080p' ? ep.hls_1080 : null) || ep.hls_720 || ep.hls_480 || ep.streamUrl;
+                if (!streamUrl) continue;
+
+                const epNumStr = String(ep.ordinal || (i + 1)).padStart(2, '0');
+                const epFileName = `Серия ${epNumStr}.mp4`;
+                const epOutPath = path.join(targetDir, epFileName);
+
+                activeDownloads[downloadId].title = `${title} - Серия ${epNumStr} (${i + 1}/${total})`;
+                broadcastDownloads();
+
+                await new Promise((resolve) => {
+                    const ytdlp = process.platform === 'win32' ? 'C:\\Users\\User\\miniconda3\\envs\\mistral-finetune\\Scripts\\yt-dlp.exe' : 'yt-dlp';
+                    const cmd = `${ytdlp} -o "${epOutPath}" "${streamUrl}" --no-playlist`;
+
+                    const proc = exec(cmd, { maxBuffer: 1024 * 1024 * 50 }, (err) => {
+                        resolve();
+                    });
+
+                    if (activeDownloads[downloadId]) {
+                        activeDownloads[downloadId].currentProc = proc;
+                    }
+
+                    proc.stdout.on('data', (chunk) => {
+                        const text = chunk.toString();
+                        const match = text.match(/\[download\]\s+([\d.]+)%\s+.*at\s+([\w./]+)/);
+                        if (match && activeDownloads[downloadId]) {
+                            const epPct = parseFloat(match[1]);
+                            const overallPct = (((i + (epPct / 100)) / total) * 100).toFixed(1);
+                            activeDownloads[downloadId].progress = `Серия ${i+1}/${total} (${overallPct}%)`;
+                            activeDownloads[downloadId].speed = match[2];
+                            if (Math.random() < 0.2) broadcastDownloads();
+                        }
+                    });
+                });
+            }
+
+            delete activeDownloads[downloadId];
+            broadcastDownloads();
+            broadcastMovies();
+        })();
+
+        return res.json({ status: 'started', downloadId });
+    }
+
+    res.status(400).json({ error: 'No episodes or torrent specified' });
 });
 
 // API: Каталог фильмов (YTS API) - kept for legacy
