@@ -76,28 +76,16 @@ export default function App() {
     setSelectedEpisodes(new Set());
     setAnimeModalTab('episodes');
 
-    if (item.source === 'anilibria') {
-      setLoadingDetail(true);
-      try {
-        const res = await fetch(`${API_BASE}/anime/details/${item.id}`);
-        const data = await res.json();
-        setAnimeDetail(data);
-        if (data.episodes && data.episodes.length > 0) {
-          setSelectedEpisodes(new Set(data.episodes.map(ep => ep.id)));
-        }
-      } catch (e) {
-        console.error(e);
-      } finally {
-        setLoadingDetail(false);
-      }
-    } else if (item.source === 'anilist' || item.source === 'shikimori') {
-      // AniList/Shikimori — это только каталоги без видео. Сначала ищем тот же тайтл
-      // на AniLibria (серии/торренты), а если там пусто — берём свежие торренты с Nyaa.
-      setLoadingDetail(true);
-      const searchTitle = item.titleEn || item.title;
-      const norm = s => (s || '').toLowerCase().replace(/[^a-z0-9]/g, '');
-      const target = norm(searchTitle);
-      try {
+    setLoadingDetail(true);
+    const searchTitle = item.titleEn || item.title;
+    const norm = s => (s || '').toLowerCase().replace(/[^a-z0-9]/g, '');
+
+    try {
+      let anilibriaId = item.source === 'anilibria' ? item.id : null;
+
+      if (anilibriaId == null) {
+        // AniList/Shikimori — это только каталоги без видео, ищем тот же тайтл на AniLibria
+        const target = norm(searchTitle);
         const res = await fetch(`${API_BASE}/anime/search?q=${encodeURIComponent(searchTitle)}&source=anilibria`);
         const results = await res.json();
         const match = (Array.isArray(results) ? results : []).find(r => {
@@ -105,35 +93,41 @@ export default function App() {
           const rt = norm(r.titleEn);
           return rt && target && (rt === target || rt.includes(target) || target.includes(rt));
         });
-        if (match) {
-          const detailRes = await fetch(`${API_BASE}/anime/details/${match.id}`);
-          const data = await detailRes.json();
+        if (match) anilibriaId = match.id;
+      }
+
+      if (anilibriaId != null) {
+        const detailRes = await fetch(`${API_BASE}/anime/details/${anilibriaId}`);
+        const data = await detailRes.json();
+        const hasContent = (data.episodes?.length > 0) || (data.torrents?.length > 0);
+        if (hasContent) {
           setAnimeDetail(data);
-          if (data.episodes && data.episodes.length > 0) {
+          if (data.episodes?.length > 0) {
             setSelectedEpisodes(new Set(data.episodes.map(ep => ep.id)));
           }
           return;
         }
-
-        const nyaaRes = await fetch(`${API_BASE}/anime/search?q=${encodeURIComponent(searchTitle)}&source=nyaa`);
-        const nyaaResults = await nyaaRes.json();
-        if (Array.isArray(nyaaResults) && nyaaResults.length > 0) {
-          const torrents = nyaaResults.map(t => ({
-            id: t.id,
-            label: t.title,
-            quality: (t.title.match(/2160p|1080p|720p|480p/i) || [])[0] || 'N/A',
-            size: t.size,
-            seeders: t.seeders,
-            magnet: t.magnet
-          }));
-          setAnimeDetail({ title: item.title, poster: item.poster, synopsis: item.synopsis, year: item.year, episodes: [], torrents });
-          setAnimeModalTab('torrents');
-        }
-      } catch (e) {
-        console.error(e);
-      } finally {
-        setLoadingDetail(false);
+        // Тайтл анонсирован на AniLibria, но серий/торрентов ещё не залили — идём на Nyaa
       }
+
+      const nyaaRes = await fetch(`${API_BASE}/anime/search?q=${encodeURIComponent(searchTitle)}&source=nyaa`);
+      const nyaaResults = await nyaaRes.json();
+      if (Array.isArray(nyaaResults) && nyaaResults.length > 0) {
+        const torrents = nyaaResults.map(t => ({
+          id: t.id,
+          label: t.title,
+          quality: (t.title.match(/2160p|1080p|720p|480p/i) || [])[0] || 'N/A',
+          size: t.size,
+          seeders: t.seeders,
+          magnet: t.magnet
+        }));
+        setAnimeDetail({ title: item.title, poster: item.poster, synopsis: item.synopsis, year: item.year, episodes: [], torrents });
+        setAnimeModalTab('torrents');
+      }
+    } catch (e) {
+      console.error(e);
+    } finally {
+      setLoadingDetail(false);
     }
   };
 
@@ -1130,11 +1124,11 @@ export default function App() {
                             <DownloadCloud size={20} /> Скачать через Торрент
                           </button>
                         </div>
-                      ) : (selectedAnime.source === 'anilist' || selectedAnime.source === 'shikimori') ? (
+                      ) : (
                         <p style={{ color: '#aaa', textAlign: 'center', padding: '2rem' }}>
                           Не найдено ни на AniLibria, ни на Nyaa — недоступно для скачивания.
                         </p>
-                      ) : null}
+                      )}
                     </div>
                   </div>
                 </div>
