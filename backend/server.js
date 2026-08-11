@@ -1,3 +1,4 @@
+require('dotenv').config();
 const express = require('express');
 const cors = require('cors');
 const axios = require('axios');
@@ -8,6 +9,7 @@ const os = require('os');
 const { exec } = require('child_process');
 const http = require('http');
 const { Server } = require('socket.io');
+const { parseEpisodes, isVideoFile } = require('./episodeParser');
 const app = express();
 const server = http.createServer(app);
 const io = new Server(server, { cors: { origin: '*' } });
@@ -110,6 +112,13 @@ app.get('/api/movies', (req, res) => {
         const items = [];
         const progressData = getProgress();
 
+        let episodesSidecar = [];
+        try {
+            const sidecarPath = path.join(dirPath, 'episodes.json');
+            if (fs.existsSync(sidecarPath)) episodesSidecar = JSON.parse(fs.readFileSync(sidecarPath, 'utf8'));
+        } catch (e) {}
+        const episodeByFileName = new Map(episodesSidecar.map(e => [e.fileName, e]));
+
         files.forEach(dirent => {
             const file = dirent.name;
             if (dirent.isDirectory()) {
@@ -156,6 +165,8 @@ app.get('/api/movies', (req, res) => {
                     coverUrl = metadata.thumbnail || metadata.cover;
                 }
 
+                const epInfo = episodeByFileName.get(file);
+
                 items.push({
                     type: 'video',
                     id: file,
@@ -164,12 +175,21 @@ app.get('/api/movies', (req, res) => {
                     poster: coverUrl,
                     synopsis: metadata.description || metadata.synopsis || '',
                     uploader: metadata.uploader || 'YouTube',
-                    progress: progressData[folder ? `${folder}/${file}` : file] || { time: 0, duration: 0 }
+                    progress: progressData[folder ? `${folder}/${file}` : file] || { time: 0, duration: 0 },
+                    episode: epInfo?.episode ?? null,
+                    episodeSource: epInfo?.source ?? null
                 });
             }
         });
 
-        res.json(items);
+        // Серии с распознанным номером — по порядку серий; нераспознанные (или
+        // папки) остаются в исходном порядке, ничего не скрываем и не додумываем.
+        const folderItems = items.filter(i => i.type === 'folder');
+        const videoItems = items.filter(i => i.type === 'video');
+        const withEpisode = videoItems.filter(i => i.episode != null).sort((a, b) => a.episode - b.episode);
+        const withoutEpisode = videoItems.filter(i => i.episode == null);
+
+        res.json([...folderItems, ...withEpisode, ...withoutEpisode]);
     });
 });
 
@@ -295,6 +315,44 @@ app.get(/^\/api\/stream\/(.+)$/, (req, res) => {
         res.writeHead(200, head);
         fs.createReadStream(filePath).pipe(res);
     }
+});
+
+// API: Стриминг файла прямо из торрента, не дожидаясь полной докачки.
+// file.createReadStream сам приоритезирует нужные куски и стримит по готовности
+// (см. webtorrent/lib/file-iterator.js).
+app.get('/api/torrent/stream/:infoHash/:fileIndex', (req, res) => {
+    const torrent = torrentClient?.torrents.find(t => t.infoHash === req.params.infoHash);
+    if (!torrent) return res.status(404).send('Torrent not found');
+
+    const file = torrent.files[parseInt(req.params.fileIndex, 10)];
+    if (!file) return res.status(404).send('File not found');
+
+    const fileSize = file.length;
+    const range = req.headers.range;
+
+    let stream;
+    if (range) {
+        const parts = range.replace(/bytes=/, "").split("-");
+        const start = parseInt(parts[0], 10);
+        const end = parts[1] ? parseInt(parts[1], 10) : fileSize - 1;
+        const chunksize = (end - start) + 1;
+        res.writeHead(206, {
+            'Content-Range': `bytes ${start}-${end}/${fileSize}`,
+            'Accept-Ranges': 'bytes',
+            'Content-Length': chunksize,
+            'Content-Type': 'video/mp4',
+        });
+        stream = file.createReadStream({ start, end });
+    } else {
+        res.writeHead(200, {
+            'Content-Length': fileSize,
+            'Content-Type': 'video/mp4',
+        });
+        stream = file.createReadStream();
+    }
+
+    stream.pipe(res);
+    res.on('close', () => stream.destroy());
 });
 
 // API: Скачать видео
@@ -691,11 +749,10 @@ app.get('/api/anime/details/:id', async (req, res) => {
     }
 });
 
-// API: Запуск скачивания аниме (серии или торрент)
-app.post('/api/anime/download', async (req, res) => {
-    const { title, posterUrl, synopsis, episodes, magnet, quality } = req.body;
-    if (!title) return res.status(400).json({ error: 'Anime title required' });
-
+// Готовит папку аниме в библиотеке + info.json + постер. Используется и для
+// полного скачивания, и для мгновенного просмотра — оба должны попадать в одно
+// и то же место библиотеки.
+function prepareAnimeFolder(title, posterUrl, synopsis) {
     const folderName = title.replace(/[/\\?%*:|"<>]/g, '').trim();
     const targetDir = path.join(MOVIES_DIR, folderName);
 
@@ -717,48 +774,153 @@ app.post('/api/anime/download', async (req, res) => {
         }).catch(err => console.error('Failed to download anime poster:', err.message));
     }
 
-    if (magnet) {
-        const downloadId = 'anime_' + Date.now();
-        torrentClient.add(magnet, { path: targetDir }, (torrent) => {
-            torrent.on('done', () => {
-                delete activeDownloads[downloadId];
-                broadcastDownloads();
-                broadcastMovies();
-            });
-            torrent.on('error', () => {
-                delete activeDownloads[downloadId];
-                broadcastDownloads();
-            });
+    return { folderName, targetDir };
+}
+
+// Разбирает номера серий и складывает результат туда, где файлы торрента реально
+// окажутся на диске (батч-торренты часто оборачивают файлы в собственную папку
+// внутри targetDir) — ничего не переименовываем и не двигаем, только сайдкар.
+async function writeEpisodesSidecar(torrent, targetDir) {
+    const videoFiles = torrent.files.filter(f => isVideoFile(f.name));
+    if (videoFiles.length === 0) return [];
+
+    const groups = new Map();
+    for (const file of videoFiles) {
+        const dir = path.dirname(path.join(targetDir, file.path));
+        if (!groups.has(dir)) groups.set(dir, []);
+        groups.get(dir).push(file.name);
+    }
+
+    const allParsed = [];
+    for (const [dir, fileNames] of groups) {
+        try {
+            const parsed = await parseEpisodes(fileNames);
+            fs.mkdirSync(dir, { recursive: true });
+            fs.writeFileSync(path.join(dir, 'episodes.json'), JSON.stringify(parsed, null, 2));
+            allParsed.push(...parsed);
+        } catch (err) {
+            console.error('Failed to parse episodes:', err.message);
+        }
+    }
+    return allParsed;
+}
+
+// Стартует (или переиспользует уже идущую) закачку магнет-ссылки аниме, ведёт
+// прогресс в activeDownloads как раньше, и резолвит metaPromise списком файлов
+// торрента, как только становятся известны метаданные — этим пользуется
+// /api/anime/torrent/open, чтобы мгновенно предложить просмотр.
+function startAnimeMagnetDownload(magnet, targetDir, title) {
+    const downloadId = 'anime_' + Date.now();
+    let resolveMeta;
+    const metaPromise = new Promise((resolve) => { resolveMeta = resolve; });
+
+    const onTorrentReady = (torrent) => {
+        torrent.on('done', () => {
+            delete activeDownloads[downloadId];
+            broadcastDownloads();
+            broadcastMovies();
+        });
+        torrent.on('error', () => {
+            delete activeDownloads[downloadId];
+            broadcastDownloads();
         });
 
-        const updateInterval = setInterval(() => {
-            const t = torrentClient.get(magnet);
-            if (t && activeDownloads[downloadId]) {
-                activeDownloads[downloadId].progress = (t.progress * 100).toFixed(1) + '%';
-                activeDownloads[downloadId].speed = (t.downloadSpeed / 1024 / 1024).toFixed(1) + ' MB/s';
-                broadcastDownloads();
-            } else {
+        const finish = async () => {
+            const parsed = await writeEpisodesSidecar(torrent, targetDir);
+            resolveMeta({ torrent, parsed });
+        };
+        if (torrent.ready) finish();
+        else torrent.once('ready', finish);
+    };
+
+    // torrentClient.get() в этой версии webtorrent асинхронный (возвращает Promise,
+    // который всегда truthy) — использовать его как синхронную проверку "уже
+    // добавлен?" нельзя, это и роняло скачивание. add() сам дедуплицирует по
+    // infoHash и синхронно возвращает Torrent — используем эту ссылку напрямую.
+    const torrent = torrentClient.add(magnet, { path: targetDir }, onTorrentReady);
+
+    const updateInterval = setInterval(() => {
+        if (!activeDownloads[downloadId]) {
+            clearInterval(updateInterval);
+            return;
+        }
+        // Если сеть на секунду умерла (роутер лёг и т.п.), внутренние структуры
+        // webtorrent-торрента могут обнулиться без нормального события 'error' —
+        // тогда чтение .progress/.downloadSpeed кидает исключение. Раньше это
+        // просто спамило лог каждую секунду, а в UI навсегда зависал последний
+        // "живой" процент — тихая ложь вместо честного "скачивание остановилось".
+        try {
+            activeDownloads[downloadId].progress = (torrent.progress * 100).toFixed(1) + '%';
+            activeDownloads[downloadId].speed = (torrent.downloadSpeed / 1024 / 1024).toFixed(1) + ' MB/s';
+            broadcastDownloads();
+        } catch (err) {
+            console.error(`Торрент "${title}" перестал отвечать, останавливаю закачку:`, err.message);
+            delete activeDownloads[downloadId];
+            clearInterval(updateInterval);
+            broadcastDownloads();
+        }
+    }, 1000);
+
+    activeDownloads[downloadId] = {
+        id: downloadId,
+        url: magnet,
+        title: `Аниме: ${title} (Торрент)`,
+        type: 'torrent',
+        progress: '0%',
+        speed: '0 MB/s',
+        process: {
+            kill: () => {
+                try { torrent.destroy(); } catch (e) {}
                 clearInterval(updateInterval);
             }
-        }, 1000);
+        }
+    };
 
-        activeDownloads[downloadId] = {
-            id: downloadId,
-            url: magnet,
-            title: `Аниме: ${title} (Торрент)`,
-            type: 'torrent',
-            progress: '0%',
-            speed: '0 MB/s',
-            process: {
-                kill: () => {
-                    const t = torrentClient.get(magnet);
-                    if (t) t.destroy();
-                    clearInterval(updateInterval);
-                }
-            }
+    broadcastDownloads();
+    return { downloadId, metaPromise };
+}
+
+// API: Мгновенный просмотр — стартует закачку магнета (в фоне докачивается в
+// библиотеку) и ждёт метаданные торрента, чтобы сразу вернуть список файлов с
+// разобранными номерами серий, не дожидаясь полной докачки.
+app.post('/api/anime/torrent/open', async (req, res) => {
+    const { title, posterUrl, synopsis, magnet } = req.body;
+    if (!title || !magnet) return res.status(400).json({ error: 'title и magnet обязательны' });
+
+    const { targetDir } = prepareAnimeFolder(title, posterUrl, synopsis);
+    const { downloadId, metaPromise } = startAnimeMagnetDownload(magnet, targetDir, title);
+
+    const timeout = new Promise((resolve) => setTimeout(() => resolve(null), 20000));
+    const result = await Promise.race([metaPromise, timeout]);
+
+    if (!result) {
+        return res.status(504).json({ error: 'Не удалось получить метаданные торрента (нет пиров?)', downloadId });
+    }
+
+    const { torrent, parsed } = result;
+    const files = torrent.files.map((f, index) => {
+        const info = parsed.find(e => e.fileName === f.name);
+        return {
+            index,
+            name: f.name,
+            relativePath: path.relative(MOVIES_DIR, path.join(targetDir, f.path)),
+            episode: info?.episode ?? null,
+            episodeSource: info?.source ?? null
         };
+    });
 
-        broadcastDownloads();
+    res.json({ downloadId, infoHash: torrent.infoHash, files });
+});
+
+// API: Запуск скачивания аниме (серии или торрент)
+app.post('/api/anime/download', async (req, res) => {
+    const { title, posterUrl, synopsis, episodes, magnet, quality } = req.body;
+    if (!title) return res.status(400).json({ error: 'Anime title required' });
+
+    const { targetDir } = prepareAnimeFolder(title, posterUrl, synopsis);
+
+    if (magnet) {
+        const { downloadId } = startAnimeMagnetDownload(magnet, targetDir, title);
         return res.json({ status: 'started', downloadId });
     }
 
@@ -859,7 +1021,7 @@ app.post('/api/torrent', (req, res) => {
     
     const downloadId = hash;
     
-    torrentClient.add(magnetURI, { path: MOVIES_DIR }, (torrent) => {
+    const torrent = torrentClient.add(magnetURI, { path: MOVIES_DIR }, (torrent) => {
         torrent.on('metadata', () => {
             const file = torrent.files.find(f => f.name.endsWith('.mp4') || f.name.endsWith('.mkv') || f.name.endsWith('.avi'));
             if (file) {
@@ -892,13 +1054,19 @@ app.post('/api/torrent', (req, res) => {
     });
     
     const updateInterval = setInterval(() => {
-        const t = torrentClient.get(magnetURI);
-        if (t && activeDownloads[downloadId]) {
-            activeDownloads[downloadId].progress = (t.progress * 100).toFixed(1) + '%';
-            activeDownloads[downloadId].speed = (t.downloadSpeed / 1024 / 1024).toFixed(1) + ' MB/s';
-            broadcastDownloads();
-        } else {
+        if (!activeDownloads[downloadId]) {
             clearInterval(updateInterval);
+            return;
+        }
+        try {
+            activeDownloads[downloadId].progress = (torrent.progress * 100).toFixed(1) + '%';
+            activeDownloads[downloadId].speed = (torrent.downloadSpeed / 1024 / 1024).toFixed(1) + ' MB/s';
+            broadcastDownloads();
+        } catch (err) {
+            console.error(`Торрент "${title}" перестал отвечать, останавливаю закачку:`, err.message);
+            delete activeDownloads[downloadId];
+            clearInterval(updateInterval);
+            broadcastDownloads();
         }
     }, 1000);
 
@@ -909,9 +1077,8 @@ app.post('/api/torrent', (req, res) => {
         type: 'torrent',
         progress: '0%',
         speed: '0 MB/s',
-        process: { kill: () => { 
-            const t = torrentClient.get(magnetURI);
-            if (t) t.destroy();
+        process: { kill: () => {
+            try { torrent.destroy(); } catch (e) {}
             clearInterval(updateInterval);
         }}
     };

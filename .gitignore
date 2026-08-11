@@ -5,3 +5,4 @@ backend/movies/
 dist/
 frontend/dist/
 *.log
+.env

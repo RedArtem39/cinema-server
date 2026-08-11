@@ -53,6 +53,8 @@ export default function App() {
   const [selectedEpisodes, setSelectedEpisodes] = useState(new Set());
   const [animeQuality, setAnimeQuality] = useState('1080p');
   const [animeModalTab, setAnimeModalTab] = useState('episodes');
+  const [openingTorrent, setOpeningTorrent] = useState(false);
+  const [torrentFilePicker, setTorrentFilePicker] = useState(null); // { infoHash, title, files }
 
   const searchAnime = async () => {
     if (!animeSearchQuery.trim()) return;
@@ -172,6 +174,56 @@ export default function App() {
       setSelectedAnime(null);
     } catch (e) {
       alert('Ошибка при скачивании торрента');
+    }
+  };
+
+  const playTorrentFile = (infoHash, title, file) => {
+    setActiveMovie({
+      title: file.episode != null ? `${title} — Серия ${file.episode}` : `${title} — ${file.name}`,
+      filename: file.relativePath,
+      streamUrl: `${API_BASE}/torrent/stream/${infoHash}/${file.index}`
+    });
+    setTorrentFilePicker(null);
+    setSelectedAnime(null);
+  };
+
+  const handleWatchNowTorrent = async (torrent) => {
+    if (!selectedAnime) return;
+    const targetMagnet = torrent?.magnet || selectedAnime.magnet;
+    if (!targetMagnet) return;
+    const title = torrent?.label ? `${animeDetail?.title || selectedAnime.title} [${torrent.quality}]` : selectedAnime.title;
+
+    setOpeningTorrent(true);
+    try {
+      const res = await fetch(`${API_BASE}/anime/torrent/open`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          title,
+          posterUrl: animeDetail?.poster || selectedAnime.poster,
+          synopsis: animeDetail?.synopsis || selectedAnime.synopsis,
+          magnet: targetMagnet
+        })
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        alert(data.error || 'Не удалось получить метаданные торрента (нет пиров?)');
+        return;
+      }
+      const videoFiles = data.files.filter(f => /\.(mp4|mkv|avi|webm)$/i.test(f.name));
+      if (videoFiles.length === 0) {
+        alert('В торренте не найдено видеофайлов');
+        return;
+      }
+      if (videoFiles.length === 1) {
+        playTorrentFile(data.infoHash, animeDetail?.title || selectedAnime.title, videoFiles[0]);
+      } else {
+        setTorrentFilePicker({ infoHash: data.infoHash, title: animeDetail?.title || selectedAnime.title, files: videoFiles });
+      }
+    } catch (e) {
+      alert('Ошибка при запуске просмотра торрента');
+    } finally {
+      setOpeningTorrent(false);
     }
   };
 
@@ -1102,13 +1154,23 @@ export default function App() {
                                   </div>
                                 </div>
 
-                                <button 
-                                  className="btn"
-                                  onClick={() => handleDownloadAnimeTorrent(t)}
-                                  style={{ padding: '0.6rem 1.2rem', fontSize: '0.9rem', display: 'flex', alignItems: 'center', gap: '6px' }}
-                                >
-                                  <DownloadCloud size={16} /> Скачать
-                                </button>
+                                <div style={{ display: 'flex', gap: '0.6rem' }}>
+                                  <button
+                                    className="btn"
+                                    disabled={openingTorrent}
+                                    onClick={() => handleWatchNowTorrent(t)}
+                                    style={{ padding: '0.6rem 1.2rem', fontSize: '0.9rem', display: 'flex', alignItems: 'center', gap: '6px', background: 'var(--accent-color)', opacity: openingTorrent ? 0.6 : 1 }}
+                                  >
+                                    <Play size={16} /> {openingTorrent ? 'Открываю...' : 'Смотреть сразу'}
+                                  </button>
+                                  <button
+                                    className="btn"
+                                    onClick={() => handleDownloadAnimeTorrent(t)}
+                                    style={{ padding: '0.6rem 1.2rem', fontSize: '0.9rem', display: 'flex', alignItems: 'center', gap: '6px' }}
+                                  >
+                                    <DownloadCloud size={16} /> Скачать в библиотеку
+                                  </button>
+                                </div>
                               </div>
                             ))
                           )}
@@ -1116,19 +1178,89 @@ export default function App() {
                       ) : selectedAnime.magnet ? (
                         <div style={{ padding: '2rem', textAlign: 'center' }}>
                           <p style={{ fontSize: '1.1rem', marginBottom: '1.5rem', color: '#fff' }}>{selectedAnime.title}</p>
-                          <button
-                            className="btn"
-                            onClick={() => handleDownloadAnimeTorrent(selectedAnime)}
-                            style={{ padding: '1rem 2rem', fontSize: '1.1rem', background: 'var(--accent-color)', display: 'inline-flex', alignItems: 'center', gap: '10px' }}
-                          >
-                            <DownloadCloud size={20} /> Скачать через Торрент
-                          </button>
+                          <div style={{ display: 'flex', gap: '1rem', justifyContent: 'center' }}>
+                            <button
+                              className="btn"
+                              disabled={openingTorrent}
+                              onClick={() => handleWatchNowTorrent(selectedAnime)}
+                              style={{ padding: '1rem 2rem', fontSize: '1.1rem', background: 'var(--accent-color)', display: 'inline-flex', alignItems: 'center', gap: '10px', opacity: openingTorrent ? 0.6 : 1 }}
+                            >
+                              <Play size={20} /> {openingTorrent ? 'Открываю...' : 'Смотреть сразу'}
+                            </button>
+                            <button
+                              className="btn"
+                              onClick={() => handleDownloadAnimeTorrent(selectedAnime)}
+                              style={{ padding: '1rem 2rem', fontSize: '1.1rem', display: 'inline-flex', alignItems: 'center', gap: '10px' }}
+                            >
+                              <DownloadCloud size={20} /> Скачать в библиотеку
+                            </button>
+                          </div>
                         </div>
                       ) : (
                         <p style={{ color: '#aaa', textAlign: 'center', padding: '2rem' }}>
                           Не найдено ни на AniLibria, ни на Nyaa — недоступно для скачивания.
                         </p>
                       )}
+                    </div>
+                  </div>
+                </div>
+              )}
+
+              {/* Выбор серии для мгновенного просмотра батч-торрента */}
+              {torrentFilePicker && (
+                <div
+                  style={{
+                    position: 'fixed', inset: 0, background: 'rgba(0,0,0,0.85)', backdropFilter: 'blur(16px)',
+                    zIndex: 1000, display: 'flex', alignItems: 'center', justifyContent: 'center', padding: '2rem'
+                  }}
+                  onClick={() => setTorrentFilePicker(null)}
+                >
+                  <div
+                    style={{
+                      background: '#161622', borderRadius: '24px', width: '100%', maxWidth: '600px', maxHeight: '80vh',
+                      overflowY: 'auto', border: '1px solid rgba(255,255,255,0.15)', padding: '1.5rem',
+                      boxShadow: '0 25px 60px rgba(0,0,0,0.8)'
+                    }}
+                    onClick={e => e.stopPropagation()}
+                  >
+                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '1rem' }}>
+                      <h3 style={{ margin: 0, color: '#fff' }}>{torrentFilePicker.title} — выбери серию</h3>
+                      <button
+                        onClick={() => setTorrentFilePicker(null)}
+                        style={{ background: 'rgba(255,255,255,0.1)', border: 'none', color: '#fff', borderRadius: '50%', width: '32px', height: '32px', display: 'flex', alignItems: 'center', justifyContent: 'center', cursor: 'pointer' }}
+                      >
+                        <X size={16} />
+                      </button>
+                    </div>
+                    <p style={{ color: '#888', fontSize: '0.85rem', marginTop: 0, marginBottom: '1rem' }}>
+                      Все серии уже качаются в библиотеку в фоне — можно начать смотреть любую, не дожидаясь докачки.
+                    </p>
+                    <div style={{ display: 'flex', flexDirection: 'column', gap: '0.6rem' }}>
+                      {[...torrentFilePicker.files].sort((a, b) => (a.episode ?? 9999) - (b.episode ?? 9999)).map(f => (
+                        <div
+                          key={f.index}
+                          onClick={() => playTorrentFile(torrentFilePicker.infoHash, torrentFilePicker.title, f)}
+                          style={{
+                            display: 'flex', justifyContent: 'space-between', alignItems: 'center', padding: '0.8rem 1rem',
+                            background: 'rgba(255,255,255,0.04)', borderRadius: '12px', border: '1px solid rgba(255,255,255,0.08)', cursor: 'pointer'
+                          }}
+                          onMouseOver={e => e.currentTarget.style.borderColor = 'var(--accent-color)'}
+                          onMouseOut={e => e.currentTarget.style.borderColor = 'rgba(255,255,255,0.08)'}
+                        >
+                          <div style={{ display: 'flex', alignItems: 'center', gap: '0.8rem', overflow: 'hidden' }}>
+                            {f.episode != null && (
+                              <span
+                                title={f.episodeSource === 'llm' ? 'Номер серии определён через LLM' : 'Номер серии определён по имени файла'}
+                                style={{ background: 'rgba(229, 9, 20, 0.85)', color: '#fff', padding: '3px 10px', borderRadius: '10px', fontSize: '0.8rem', fontWeight: 600, flexShrink: 0 }}
+                              >
+                                Серия {f.episode}
+                              </span>
+                            )}
+                            <span style={{ color: '#ccc', fontSize: '0.85rem', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>{f.name}</span>
+                          </div>
+                          <Play size={18} color="var(--accent-color)" style={{ flexShrink: 0 }} />
+                        </div>
+                      ))}
                     </div>
                   </div>
                 </div>
@@ -1438,7 +1570,17 @@ export default function App() {
                         </button>
                       </div>
                       <div className="movie-info">
-                        <div className="movie-title">{movie.title}</div>
+                        <div className="movie-title">
+                          {movie.episode != null && (
+                            <span
+                              title={`Номер серии определён ${movie.episodeSource === 'llm' ? 'через LLM' : 'по имени файла'}: ${movie.filename.split('/').pop()}`}
+                              style={{ background: 'rgba(229, 9, 20, 0.85)', color: '#fff', padding: '2px 8px', borderRadius: '8px', fontSize: '0.75rem', fontWeight: 600, marginRight: '6px' }}
+                            >
+                              Серия {movie.episode}
+                            </span>
+                          )}
+                          {movie.title}
+                        </div>
                       </div>
                     </div>
                   );
@@ -1928,7 +2070,7 @@ function CustomVideoPlayer({ movie, onClose, onEnded, isMinimized, onMinimize, o
             crossOrigin="anonymous"
             style={isMinimized ? {pointerEvents: 'none'} : {}}
           >
-            <source src={`${API_BASE}/stream/${encodeURIComponent(movie.filename)}`} type="video/mp4" />
+            <source src={movie.streamUrl || `${API_BASE}/stream/${encodeURIComponent(movie.filename)}`} type="video/mp4" />
             {movie.subs && movie.subs.map((s, i) => (
               <track key={i} src={s.src} kind="subtitles" srcLang={s.srclang} label={s.label} default={i === 0 && subsEnabled} />
             ))}
