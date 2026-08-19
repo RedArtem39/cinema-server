@@ -6,5 +6,7 @@ dist/
 frontend/dist/
 *.log
 .env
+
+# runtime state, personal to each install
 backend/progress.json
 backend/shares.json
