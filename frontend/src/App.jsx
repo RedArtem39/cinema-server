@@ -1,5 +1,5 @@
 import { useState, useEffect, useRef } from 'react';
-import { Play, X, Film, DownloadCloud, Volume2, VolumeX, Maximize, Pause, FastForward, Rewind, Tv, Trash2, Sparkles, CheckCircle, Search, Subtitles, Minimize2, Settings, Folder, ArrowLeft, Share2, Link, Copy, HardDrive, Users } from 'lucide-react';
+import { Play, X, Film, DownloadCloud, Volume2, VolumeX, Maximize, Pause, FastForward, Rewind, Tv, Trash2, Sparkles, CheckCircle, Search, Subtitles, Minimize2, Settings, Folder, ArrowLeft, Share2, Link, Copy, HardDrive, Users, Repeat, ListMusic, Headphones } from 'lucide-react';
 import { io } from 'socket.io-client';
 import './index.css';
 
@@ -20,6 +20,9 @@ export default function App() {
   const [isPlayerMinimized, setIsPlayerMinimized] = useState(false);
   const [currentPlaylist, setCurrentPlaylist] = useState([]);
   const [hoveredPoster, setHoveredPoster] = useState(null);
+  // playerMode: 'queue' | 'audio'
+  const [playerMode, setPlayerMode] = useState('queue');
+  const [audioRepeat, setAudioRepeat] = useState(false);
   const [searchQuery, setSearchQuery] = useState('');
   const [activeTab, setActiveTab] = useState('library');
   const [showSettings, setShowSettings] = useState(false);
@@ -680,7 +683,7 @@ export default function App() {
     if (currentIndex >= 0 && currentIndex < currentPlaylist.length - 1) {
       setActiveMovie(currentPlaylist[currentIndex + 1]);
     } else {
-      setActiveMovie(null); // Playlist finished
+      setActiveMovie(null);
     }
   };
 
@@ -1613,6 +1616,10 @@ export default function App() {
             onMaximize={() => setIsPlayerMinimized(false)}
             onClose={() => { setActiveMovie(null); setIsPlayerMinimized(false); fetchMovies(); }} 
             onEnded={handleNextMovie}
+            playerMode={playerMode}
+            onPlayerModeChange={setPlayerMode}
+            audioRepeat={audioRepeat}
+            onAudioRepeatChange={setAudioRepeat}
           />
         )}
 
@@ -1798,7 +1805,7 @@ export default function App() {
   );
 }
 
-function CustomVideoPlayer({ movie, onClose, onEnded, isMinimized, onMinimize, onMaximize, syncMode, syncRoom, socket }) {
+function CustomVideoPlayer({ movie, onClose, onEnded, isMinimized, onMinimize, onMaximize, syncMode, syncRoom, socket, playerMode = 'queue', onPlayerModeChange, audioRepeat = false, onAudioRepeatChange }) {
   const videoRef = useRef(null);
   const [isPlaying, setIsPlaying] = useState(true);
   const [progress, setProgress] = useState(0);
@@ -1925,6 +1932,16 @@ function CustomVideoPlayer({ movie, onClose, onEnded, isMinimized, onMinimize, o
     if (Math.abs(current - lastSavedTime.current) > 5) {
       saveProgress(current, total);
       lastSavedTime.current = current;
+    }
+  };
+
+  const handleVideoEnded = () => {
+    if (playerMode === 'audio' && audioRepeat && videoRef.current) {
+      videoRef.current.currentTime = 0;
+      videoRef.current.play();
+      setIsPlaying(true);
+    } else {
+      if (onEnded) onEnded();
     }
   };
 
@@ -2060,21 +2077,54 @@ function CustomVideoPlayer({ movie, onClose, onEnded, isMinimized, onMinimize, o
             </button>
           </div>
         ) : (
-          <video 
-            ref={videoRef}
-            autoPlay 
-            onClick={!isMinimized && !showSettings ? togglePlay : undefined}
-            onTimeUpdate={handleTimeUpdate}
-            onLoadedMetadata={handleLoadedMetadata}
-            onEnded={onEnded}
-            crossOrigin="anonymous"
-            style={isMinimized ? {pointerEvents: 'none'} : {}}
-          >
-            <source src={movie.streamUrl || `${API_BASE}/stream/${encodeURIComponent(movie.filename)}`} type="video/mp4" />
-            {movie.subs && movie.subs.map((s, i) => (
-              <track key={i} src={s.src} kind="subtitles" srcLang={s.srclang} label={s.label} default={i === 0 && subsEnabled} />
-            ))}
-          </video>
+          <>
+            {/* Audio-only mode: show poster + title instead of video */}
+            {playerMode === 'audio' && !isMinimized && (
+              <div style={{
+                position: 'absolute', inset: 0, display: 'flex', flexDirection: 'column',
+                alignItems: 'center', justifyContent: 'center', zIndex: 5, background: 'rgba(0,0,0,0.85)',
+                gap: '1.5rem', pointerEvents: 'none'
+              }}>
+                {movie.poster ? (
+                  <img src={movie.poster} alt={movie.title} style={{
+                    width: '180px', height: '260px', objectFit: 'cover',
+                    borderRadius: '16px', boxShadow: '0 20px 60px rgba(0,0,0,0.8)'
+                  }} />
+                ) : (
+                  <div style={{
+                    width: '180px', height: '260px', background: 'linear-gradient(135deg, #1a1a2e, #16213e)',
+                    borderRadius: '16px', display: 'flex', alignItems: 'center', justifyContent: 'center'
+                  }}>
+                    <Headphones size={64} color="var(--accent-color, #6c63ff)" />
+                  </div>
+                )}
+                <div style={{ textAlign: 'center', color: '#fff' }}>
+                  <div style={{ fontSize: '1.4rem', fontWeight: 700, marginBottom: '0.3rem' }}>{movie.title || movie.filename}</div>
+                  <div style={{ fontSize: '0.85rem', color: 'rgba(255,255,255,0.5)', display: 'flex', alignItems: 'center', gap: '6px', justifyContent: 'center' }}>
+                    <Headphones size={14} /> Аудио режим
+                  </div>
+                </div>
+              </div>
+            )}
+            <video 
+              ref={videoRef}
+              autoPlay 
+              onClick={!isMinimized && !showSettings ? togglePlay : undefined}
+              onTimeUpdate={handleTimeUpdate}
+              onLoadedMetadata={handleLoadedMetadata}
+              onEnded={handleVideoEnded}
+              crossOrigin="anonymous"
+              style={playerMode === 'audio' && !isMinimized
+                ? { opacity: 0, pointerEvents: 'none', position: 'absolute' }
+                : isMinimized ? {pointerEvents: 'none'} : {}
+              }
+            >
+              <source src={movie.streamUrl || `${API_BASE}/stream/${encodeURIComponent(movie.filename)}`} type="video/mp4" />
+              {movie.subs && movie.subs.map((s, i) => (
+                <track key={i} src={s.src} kind="subtitles" srcLang={s.srclang} label={s.label} default={i === 0 && subsEnabled} />
+              ))}
+            </video>
+          </>
         )}
         
         {!isMinimized && showSettings && (
@@ -2119,7 +2169,7 @@ function CustomVideoPlayer({ movie, onClose, onEnded, isMinimized, onMinimize, o
         )}
 
         {!isMinimized && (
-          <div className={`custom-controls ${showControls ? 'active' : ''}`}>
+          <div className={`custom-controls ${(showControls || playerMode === 'audio') ? 'active' : ''}`}>
             <div className="progress-bar" onClick={handleProgressClick}>
               <div className="progress-filled" style={{ width: `${progress}%` }}></div>
             </div>
@@ -2140,6 +2190,42 @@ function CustomVideoPlayer({ movie, onClose, onEnded, isMinimized, onMinimize, o
               </div>
               
               <div className="controls-right">
+                {/* Player Mode controls */}
+                {onPlayerModeChange && (
+                  <div style={{ display: 'flex', alignItems: 'center', gap: '6px', marginRight: '8px' }}>
+                    {/* Repeat toggle — only visible in audio mode */}
+                    {playerMode === 'audio' && onAudioRepeatChange && (
+                      <button
+                        className="control-btn"
+                        onClick={() => onAudioRepeatChange(!audioRepeat)}
+                        title={audioRepeat ? 'Повтор включён — нажми чтобы выключить' : 'Включить повтор'}
+                        style={{
+                          padding: '6px 10px', borderRadius: '8px', marginLeft: 0,
+                          background: audioRepeat ? 'rgba(108,99,255,0.35)' : 'rgba(255,255,255,0.07)',
+                          color: audioRepeat ? 'var(--accent-color, #6c63ff)' : 'rgba(255,255,255,0.5)',
+                          border: audioRepeat ? '1px solid var(--accent-color, #6c63ff)' : '1px solid transparent',
+                          transition: 'all 0.2s'
+                        }}
+                      >
+                        <Repeat size={16} />
+                      </button>
+                    )}
+                    {/* Audio mode toggle */}
+                    <button
+                      className="control-btn"
+                      onClick={() => onPlayerModeChange(playerMode === 'audio' ? 'queue' : 'audio')}
+                      title={playerMode === 'audio' ? 'Выйти из аудио режима' : 'Аудио режим (только звук)'}
+                      style={{
+                        padding: '6px 10px', borderRadius: '8px', marginLeft: 0,
+                        background: playerMode === 'audio' ? 'var(--accent-color, #6c63ff)' : 'rgba(255,255,255,0.07)',
+                        color: playerMode === 'audio' ? '#fff' : 'rgba(255,255,255,0.6)',
+                        transition: 'all 0.2s'
+                      }}
+                    >
+                      <Headphones size={18} />
+                    </button>
+                  </div>
+                )}
                 <button 
                   className={`control-btn cast-btn ${isCasting ? 'active-cast' : ''}`} 
                   onClick={toggleCast}
