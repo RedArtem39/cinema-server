@@ -5,7 +5,10 @@ services:
       - "5000:5000"
     volumes:
       - ./backend/movies:/app/movies
+      - ./backend/data:/app/data
       - ./backend/.env:/app/.env
+    environment:
+      - DATA_DIR=/app/data
     restart: unless-stopped
 
   frontend:

@@ -485,6 +485,8 @@ body {
 .player-overlay {
   position: fixed;
   top: 0; left: 0; right: 0; bottom: 0;
+  height: 100vh;
+  height: 100dvh; /* мобильные браузеры: 100vh включает скрытую область под панелью браузера, dvh/svh — только видимую */
   background: var(--bg-color);
   z-index: 1000;
   display: flex;
@@ -497,7 +499,7 @@ body {
   position: fixed;
   bottom: 2rem;
   right: 2rem;
-  width: 400px;
+  width: min(400px, calc(100vw - 2rem));
   height: 225px; /* 16:9 */
   background: #000;
   border-radius: 12px;
@@ -555,6 +557,7 @@ body {
   position: relative;
   width: 100vw;
   height: 100vh;
+  height: 100dvh;
   display: flex;
   justify-content: center;
   align-items: center;
@@ -571,6 +574,7 @@ video {
   bottom: 0; left: 0; right: 0;
   background: linear-gradient(to top, rgba(17,17,16,0.9), transparent);
   padding: 2rem;
+  padding-bottom: calc(2rem + env(safe-area-inset-bottom, 0px)); /* iPhone home-индикатор и нижние панели браузера */
   opacity: 0;
   transform: translateY(20px);
   transition: all 0.4s ease;
@@ -584,7 +588,7 @@ video {
 
 .progress-bar {
   height: 4px;
-  background: rgba(255,255,255,0.1);
+  background: rgba(255,255,255,0.2);
   margin-bottom: 1.5rem;
   cursor: pointer;
   position: relative;
@@ -593,7 +597,7 @@ video {
 
 .progress-filled {
   height: 100%;
-  background: var(--text-main);
+  background: #fff;
   border-radius: 2px;
 }
 
@@ -615,6 +619,11 @@ video {
   color: var(--text-main);
   cursor: pointer;
   opacity: 0.7;
+  padding: 6px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  touch-action: manipulation;
   transition: opacity 0.2s ease, transform 0.2s ease;
 }
 
@@ -628,6 +637,7 @@ video {
   font-size: 0.9rem;
   color: var(--text-secondary);
   letter-spacing: 0.05em;
+  white-space: nowrap;
 }
 
 /* Progress & Subtitles tracking on grid */
@@ -760,16 +770,118 @@ video {
   }
 
   .custom-controls {
-    padding: 1rem;
+    padding: 0.75rem;
+    padding-bottom: calc(1.5rem + env(safe-area-inset-bottom, 0px));
   }
 
   .controls-left, .controls-right {
-    gap: 0.8rem;
+    gap: 0.5rem;
+  }
+
+  .control-btn {
+    padding: 8px;
   }
 
   .control-btn svg {
     width: 20px;
     height: 20px;
+  }
+
+  .progress-bar {
+    height: 6px;
+    margin-bottom: 0.75rem;
+    background: rgba(255,255,255,0.25);
+  }
+
+  .player-minimized {
+    width: min(400px, calc(100vw - 1.5rem));
+    right: 0.75rem;
+    left: 0.75rem;
+    bottom: calc(0.75rem + env(safe-area-inset-bottom, 0px));
+    margin: 0 auto;
+  }
+}
+
+/* Очень узкие экраны (портрет): влезают не все кнопки — прячем второстепенное */
+@media (max-width: 480px) {
+  .cast-btn {
+    display: none;
+  }
+
+  /* «Свернуть» дублирует полноэкранный режим на телефоне — скрываем */
+  .control-btn[title*="Фоновый"] {
+    display: none;
+  }
+
+  .time-display {
+    font-size: 0.7rem;
+  }
+
+  .custom-controls {
+    padding: 0.5rem 0.75rem;
+    padding-bottom: calc(0.75rem + env(safe-area-inset-bottom, 0px));
+  }
+
+  .controls-left, .controls-right {
+    gap: 0.35rem;
+  }
+
+  .control-btn {
+    padding: 6px;
+  }
+
+  .control-btn svg {
+    width: 20px;
+    height: 20px;
+  }
+}
+
+/* Ландшафт / фуллскрин на телефоне (низкий экран): всё в 2 раза компактнее */
+@media (max-height: 500px) and (orientation: landscape) {
+  .cast-btn {
+    display: none;
+  }
+
+  .control-btn[title*="Фоновый"] {
+    display: none;
+  }
+
+  .custom-controls {
+    padding: 0.25rem 0.6rem;
+    padding-bottom: calc(0.4rem + env(safe-area-inset-bottom, 0px));
+  }
+
+  .progress-bar {
+    height: 3px;
+    margin-bottom: 0.4rem;
+  }
+
+  .controls-left, .controls-right {
+    gap: 0.25rem;
+  }
+
+  .control-btn {
+    padding: 3px;
+  }
+
+  .control-btn svg {
+    width: 13px;
+    height: 13px;
+  }
+
+  .time-display {
+    font-size: 0.6rem;
+    letter-spacing: 0.02em;
+  }
+
+  .close-btn {
+    top: 0.75rem;
+    right: 0.75rem;
+  }
+
+  .close-btn svg {
+    width: 18px;
+    height: 18px;
   }
 }
 

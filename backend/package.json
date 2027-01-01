@@ -17,5 +17,11 @@
     "express": "^5.2.1",
     "socket.io": "^4.8.3",
     "webtorrent": "^3.0.16"
+  },
+  "allowScripts": {
+    "bufferutil@4.1.0": true,
+    "utf-8-validate@6.0.6": true,
+    "node-datachannel@0.32.3": true,
+    "utp-native@2.5.3": true
   }
 }

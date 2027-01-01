@@ -318,6 +318,11 @@ export default function App() {
       fetchMovies(currentFolder);
     });
 
+    // смотрят с телефона или другой вкладки — полоски в библиотеке двигаются сразу
+    socket.on('progress_updated', ({ filename, progress }) => {
+      setMovies(list => list.map(m => m.filename === filename ? { ...m, progress } : m));
+    });
+
     socket.on('game_state', (state) => {
       const canvas = document.getElementById('gameCanvas');
       if (!canvas) return;
@@ -702,7 +707,7 @@ export default function App() {
   if (guestMode) {
     if (activeMovie) {
       return (
-        <div style={{width: '100vw', height: '100vh', background: '#000'}}>
+        <div style={{width: '100vw', height: '100dvh', background: '#000'}}>
           <CustomVideoPlayer 
              movie={activeMovie} 
              onClose={() => setActiveMovie(null)} 
@@ -716,7 +721,7 @@ export default function App() {
     }
 
     return (
-      <div style={{minHeight: '100vh', width: '100vw', background: '#0f0f0f', color: '#fff', position: 'relative', overflow: 'hidden', fontFamily: 'sans-serif'}}>
+      <div style={{minHeight: '100dvh', width: '100vw', background: '#0f0f0f', color: '#fff', position: 'relative', overflow: 'hidden', fontFamily: 'sans-serif'}}>
         {/* Dynamic Fullscreen Background */}
         <div id="ps5-bg" style={{
           position: 'absolute', inset: -50, 
@@ -883,13 +888,13 @@ export default function App() {
                     value={animeSearchQuery}
                     onChange={e => setAnimeSearchQuery(e.target.value)}
                     onKeyDown={e => e.key === 'Enter' && searchAnime()}
-                    style={{ flex: 1, minWidth: '280px' }}
+                    style={{ flex: '1 1 280px', minWidth: 0, maxWidth: '100%' }}
                   />
 
                   <select 
                     value={animeSource} 
                     onChange={e => setAnimeSource(e.target.value)}
-                    style={{ background: '#1a1a24', color: '#fff', border: '1px solid #333', borderRadius: '12px', padding: '0 1rem', fontSize: '0.95rem', cursor: 'pointer' }}
+                    style={{ background: '#1a1a24', color: '#fff', border: '1px solid #333', borderRadius: '12px', padding: '0 1rem', fontSize: '0.95rem', cursor: 'pointer', flex: '0 1 auto', minWidth: 0, maxWidth: '100%' }}
                   >
                     <option value="anilibria">Все источники (AniLibria + AniList + Shikimori)</option>
                     <option value="shikimori">Только Shikimori (Каталог)</option>
@@ -1818,6 +1823,8 @@ function CustomVideoPlayer({ movie, onClose, onEnded, isMinimized, onMinimize, o
   const [playbackRate, setPlaybackRate] = useState(1);
   const timeoutRef = useRef(null);
   const lastSavedTime = useRef(0);
+  // пока не знаем свежую точку — ничего не сохраняем, иначе начало видео затрёт её
+  const progressReady = useRef(false);
 
   const emitSync = (event) => {
     if (syncMode && socket && videoRef.current) {
@@ -1870,10 +1877,41 @@ function CustomVideoPlayer({ movie, onClose, onEnded, isMinimized, onMinimize, o
 
   const handleMouseMove = () => {
     setShowControls(true);
+    scheduleHideControls();
+  };
+
+  const isTouchDevice = () => window.matchMedia?.('(pointer: coarse)').matches;
+
+  const scheduleHideControls = () => {
     clearTimeout(timeoutRef.current);
     timeoutRef.current = setTimeout(() => {
-      if (isPlaying && !isCasting) setShowControls(false);
-    }, 2500);
+      // не прячем, пока активно меню настроек, идёт каст или аудио-режим
+      if (isPlaying && !isCasting && !showSettings && playerMode !== 'audio') {
+        setShowControls(false);
+      }
+    }, 3000);
+  };
+
+  // Тап/клик по видео (или пустому полю вокруг): на тач-устройствах — показать/скрыть контролы,
+  // на десктопе — play/pause (как раньше)
+  const handleVideoTap = () => {
+    if (isMinimized || isCasting) return;
+    if (showSettings) {
+      setShowSettings(false);
+      scheduleHideControls();
+      return;
+    }
+    if (isTouchDevice()) {
+      if (showControls) {
+        setShowControls(false);
+        clearTimeout(timeoutRef.current);
+      } else {
+        setShowControls(true);
+        scheduleHideControls();
+      }
+    } else {
+      togglePlay();
+    }
   };
 
   const togglePlay = () => {
@@ -1912,14 +1950,46 @@ function CustomVideoPlayer({ movie, onClose, onEnded, isMinimized, onMinimize, o
   };
 
   const saveProgress = async (time, total) => {
+    if (!progressReady.current || !(time > 0) || !Number.isFinite(total)) return;
+    lastSavedTime.current = time;
     try {
       await fetch(`${API_BASE}/progress`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ filename: movie.filename, time, duration: total })
+        body: JSON.stringify({ filename: movie.filename, time, duration: total }),
+        keepalive: true // дойдёт, даже если вкладку закрывают
       });
     } catch (e) {}
   };
+
+  // Пауза, закрытие плеера или вкладки. Если позиция не менялась — молчим: вкладка,
+  // забытая на паузе, не должна затирать то, что досмотрели на телефоне.
+  const saveNow = () => {
+    const video = videoRef.current;
+    if (video && Math.abs(video.currentTime - lastSavedTime.current) > 0.5) {
+      saveProgress(video.currentTime, video.duration);
+    }
+  };
+
+  const handleClose = () => {
+    if (!isCasting) saveNow();
+    onClose();
+  };
+
+  useEffect(() => {
+    window.addEventListener('pagehide', saveNow);
+    return () => window.removeEventListener('pagehide', saveNow);
+  }, [movie.filename]);
+
+  // Следующая серия: смена <source> сама по себе видео не переключает
+  const loadedFilename = useRef(movie.filename);
+  useEffect(() => {
+    if (loadedFilename.current === movie.filename) return;
+    loadedFilename.current = movie.filename;
+    progressReady.current = false;
+    lastSavedTime.current = 0;
+    videoRef.current.load();
+  }, [movie.filename]);
 
   const handleTimeUpdate = () => {
     if (isCasting || !videoRef.current) return;
@@ -1931,12 +2001,11 @@ function CustomVideoPlayer({ movie, onClose, onEnded, isMinimized, onMinimize, o
     // Save progress every 5 seconds
     if (Math.abs(current - lastSavedTime.current) > 5) {
       saveProgress(current, total);
-      lastSavedTime.current = current;
     }
   };
 
   const handleVideoEnded = () => {
-    if (playerMode === 'audio' && audioRepeat && videoRef.current) {
+    if (audioRepeat && videoRef.current) {
       videoRef.current.currentTime = 0;
       videoRef.current.play();
       setIsPlaying(true);
@@ -1970,12 +2039,27 @@ function CustomVideoPlayer({ movie, onClose, onEnded, isMinimized, onMinimize, o
     return () => cancelAnimationFrame(animationFrame);
   }, [isMinimized, isCasting]);
 
+  // movie.progress мог устареть, пока библиотека была открыта, поэтому спрашиваем сервер
+  const resumeFromServer = async () => {
+    const filename = movie.filename;
+    let saved = movie.progress;
+    try {
+      const res = await fetch(`${API_BASE}/progress?filename=${encodeURIComponent(filename)}`);
+      if (res.ok) saved = await res.json();
+    } catch (e) {}
+    const video = videoRef.current;
+    if (!video || loadedFilename.current !== filename) return;
+    if (saved && saved.time > 0 && saved.time < video.duration - 10) {
+      video.currentTime = saved.time;
+      lastSavedTime.current = saved.time;
+    }
+    progressReady.current = true;
+  };
+
   const handleLoadedMetadata = () => {
     if (videoRef.current) {
       setDuration(videoRef.current.duration);
-      if (movie.progress && movie.progress.time > 0 && movie.progress.time < videoRef.current.duration - 10) {
-        videoRef.current.currentTime = movie.progress.time;
-      }
+      resumeFromServer();
       
       // Load available tracks for the settings menu
       const aTracks = [];
@@ -2051,9 +2135,9 @@ function CustomVideoPlayer({ movie, onClose, onEnded, isMinimized, onMinimize, o
 
   return (
     <div className={isMinimized ? "player-minimized" : "player-overlay"} onMouseMove={handleMouseMove}>
-      <button className="close-btn" onClick={onClose} style={{ zIndex: 100 }}><X size={28} /></button>
+      <button className="close-btn" onClick={handleClose} style={{ zIndex: 100 }}><X size={28} /></button>
       
-      <div className={`player-wrapper ${isCasting ? 'casting-mode' : ''}`} onClick={isMinimized ? onMaximize : undefined} style={{cursor: isMinimized ? 'pointer' : 'default'}}>
+      <div className={`player-wrapper ${isCasting ? 'casting-mode' : ''}`} onClick={isMinimized ? onMaximize : (e) => { if (e.target === e.currentTarget) handleVideoTap(); }} style={{cursor: isMinimized ? 'pointer' : 'default'}}>
         
         {!isMinimized && !isCasting && (
           <canvas
@@ -2109,8 +2193,10 @@ function CustomVideoPlayer({ movie, onClose, onEnded, isMinimized, onMinimize, o
             <video 
               ref={videoRef}
               autoPlay 
-              onClick={!isMinimized && !showSettings ? togglePlay : undefined}
+              onClick={!isMinimized && !showSettings ? handleVideoTap : undefined}
+              onTouchEnd={!isMinimized && !showSettings ? (e) => { e.preventDefault(); handleVideoTap(); } : undefined}
               onTimeUpdate={handleTimeUpdate}
+              onPause={() => { if (!isCasting) saveNow(); }}
               onLoadedMetadata={handleLoadedMetadata}
               onEnded={handleVideoEnded}
               crossOrigin="anonymous"
@@ -2193,8 +2279,8 @@ function CustomVideoPlayer({ movie, onClose, onEnded, isMinimized, onMinimize, o
                 {/* Player Mode controls */}
                 {onPlayerModeChange && (
                   <div style={{ display: 'flex', alignItems: 'center', gap: '6px', marginRight: '8px' }}>
-                    {/* Repeat toggle — only visible in audio mode */}
-                    {playerMode === 'audio' && onAudioRepeatChange && (
+                    {/* Repeat toggle — available in any player mode */}
+                    {onAudioRepeatChange && (
                       <button
                         className="control-btn"
                         onClick={() => onAudioRepeatChange(!audioRepeat)}

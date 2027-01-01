@@ -8,5 +8,6 @@ frontend/dist/
 .env
 
 # runtime state, personal to each install
-backend/progress.json
+backend/progress.json*
+backend/data/
 backend/shares.json

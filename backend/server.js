@@ -6,7 +6,7 @@ const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
 const os = require('os');
-const { exec } = require('child_process');
+const { exec, execFile, spawn } = require('child_process');
 const http = require('http');
 const { Server } = require('socket.io');
 const { parseEpisodes, isVideoFile } = require('./episodeParser');
@@ -34,28 +34,85 @@ app.use(cors());
 app.use(express.json());
 
 const MOVIES_DIR = path.join(__dirname, 'movies');
-const PROGRESS_FILE = path.join(__dirname, 'progress.json');
-const SHARES_FILE = path.join(__dirname, 'shares.json');
+// Тайминги и share-ссылки. В Docker указывает на volume, иначе пересборка контейнера их сотрёт.
+const DATA_DIR = process.env.DATA_DIR || __dirname;
+const PROGRESS_FILE = path.join(DATA_DIR, 'progress.json');
+const SHARES_FILE = path.join(DATA_DIR, 'shares.json');
 
 if (!fs.existsSync(MOVIES_DIR)) fs.mkdirSync(MOVIES_DIR);
+fs.mkdirSync(DATA_DIR, { recursive: true });
 if (!fs.existsSync(PROGRESS_FILE)) fs.writeFileSync(PROGRESS_FILE, '{}');
 if (!fs.existsSync(SHARES_FILE)) fs.writeFileSync(SHARES_FILE, '{}');
+
+// yt-dlp: путь можно переопределить через YTDLP_PATH (например на Windows)
+const YTDLP = process.env.YTDLP_PATH || 'yt-dlp';
+
+// Безопасно резолвит относительный путь внутри MOVIES_DIR. Возвращает null,
+// если путь выходит за пределы (../, соседние папки вида movies-evil и т.п.).
+function safePath(rel) {
+    const p = path.resolve(MOVIES_DIR, rel || '');
+    return (p === MOVIES_DIR || p.startsWith(MOVIES_DIR + path.sep)) ? p : null;
+}
+
+// На Windows yt-dlp.exe держит работу в дочернем процессе, обычный kill() его не останавливает
+function killProcess(proc) {
+    if (process.platform === 'win32' && proc.pid) execFile('taskkill', ['/PID', String(proc.pid), '/T', '/F'], () => {});
+    else proc.kill();
+}
+
+const isHttpUrl = (u) => typeof u === 'string' && /^https?:\/\//i.test(u.trim());
+
+// Разбирает заголовок Range. null — нет Range, 'invalid' — отдать 416.
+function parseRange(header, size) {
+    if (!header) return null;
+    const m = /^bytes=(\d*)-(\d*)$/.exec(header.trim());
+    if (!m || (m[1] === '' && m[2] === '')) return 'invalid';
+    let start, end;
+    if (m[1] === '') {            // bytes=-500 — последние 500 байт
+        const n = parseInt(m[2], 10);
+        start = Math.max(size - n, 0);
+        end = size - 1;
+    } else {
+        start = parseInt(m[1], 10);
+        end = m[2] === '' ? size - 1 : Math.min(parseInt(m[2], 10), size - 1);
+    }
+    if (start > end || start >= size) return 'invalid';
+    return { start, end };
+}
 
 let currentMpvProcess = null;
 const activeDownloads = {};
 
 // Helper: load progress
 function getProgress() {
+    let raw;
     try {
-        return JSON.parse(fs.readFileSync(PROGRESS_FILE, 'utf8'));
+        raw = fs.readFileSync(PROGRESS_FILE, 'utf8');
+    } catch (err) {
+        if (err.code === 'ENOENT') return {};
+        throw err; // файл есть, но не читается: вернуть {} — значит затереть его следующей записью
+    }
+    try {
+        return JSON.parse(raw);
     } catch {
+        const backup = `${PROGRESS_FILE}.broken-${Date.now()}`;
+        fs.renameSync(PROGRESS_FILE, backup);
+        console.error(`progress.json повреждён, сохранён как ${backup}`);
         return {};
     }
 }
 
 // Helper: save progress
+// Атомарная запись: пишем во временный файл и переименовываем, чтобы падение
+// посреди записи не оставило битый JSON.
+function writeJsonAtomic(file, data) {
+    const tmp = file + '.tmp';
+    fs.writeFileSync(tmp, JSON.stringify(data, null, 2));
+    fs.renameSync(tmp, file);
+}
+
 function saveProgress(data) {
-    fs.writeFileSync(PROGRESS_FILE, JSON.stringify(data, null, 2));
+    writeJsonAtomic(PROGRESS_FILE, data);
 }
 
 function getShares() {
@@ -63,7 +120,7 @@ function getShares() {
 }
 
 function saveShares(data) {
-    fs.writeFileSync(SHARES_FILE, JSON.stringify(data, null, 2));
+    writeJsonAtomic(SHARES_FILE, data);
 }
 
 
@@ -74,16 +131,20 @@ io.on('connection', (socket) => {
     
     // Sync viewing rooms
     socket.on('join_room', (room) => {
+        if (typeof room !== 'string' || !room) return;
         socket.join(room);
         console.log(`Socket ${socket.id} joined room ${room}`);
     });
     socket.on('sync_play', (data) => {
+        if (!data || typeof data.room !== 'string' || !data.room) return;
         socket.to(data.room).emit('sync_play', data.time);
     });
     socket.on('sync_pause', (data) => {
+        if (!data || typeof data.room !== 'string' || !data.room) return;
         socket.to(data.room).emit('sync_pause', data.time);
     });
     socket.on('sync_seek', (data) => {
+        if (!data || typeof data.room !== 'string' || !data.room) return;
         socket.to(data.room).emit('sync_seek', data.time);
     });
 });
@@ -102,15 +163,16 @@ function broadcastMovies() {
 // API: Получить список фильмов
 app.get('/api/movies', (req, res) => {
     const folder = req.query.folder || '';
-    const dirPath = path.join(MOVIES_DIR, folder);
-    if (!dirPath.startsWith(MOVIES_DIR)) return res.status(403).json({error: 'Forbidden'});
+    const dirPath = safePath(folder);
+    if (!dirPath) return res.status(403).json({error: 'Forbidden'});
     if (!fs.existsSync(dirPath)) return res.json([]);
 
     fs.readdir(dirPath, { withFileTypes: true }, (err, files) => {
         if (err) return res.status(500).json({ error: 'Failed to read directory' });
 
         const items = [];
-        const progressData = getProgress();
+        let progressData = {};
+        try { progressData = getProgress(); } catch (e) { console.error('Не читается progress.json:', e.message); }
 
         let episodesSidecar = [];
         try {
@@ -194,9 +256,9 @@ app.get('/api/movies', (req, res) => {
 });
 
 app.get('/api/steam/start', (req, res) => {
-    exec('DISPLAY=:99 steam &', (err) => {
-        if (err) console.error(err);
-    });
+    const p = spawn('steam', [], { env: { ...process.env, DISPLAY: ':99' }, detached: true, stdio: 'ignore' });
+    p.on('error', (err) => console.error(err));
+    p.unref();
     res.json({ success: true });
 });
 
@@ -211,7 +273,11 @@ app.get('/api/ips', (req, res) => {
             }
         }
     }
-    ips.push({name: 'Radmin VPN', ip: '26.75.184.202'}); ips.push({name: 'Tailscale', ip: '100.105.111.100'}); res.json(ips);
+    for (const extra of (process.env.EXTRA_IPS || '').split(',')) {
+        const [name, ip] = extra.split('=').map(x => x && x.trim());
+        if (name && ip) ips.push({ name, ip });
+    }
+    res.json(ips);
 });
 
 // API: Создать Share-ссылку
@@ -241,8 +307,8 @@ app.get('/api/share/:token', (req, res) => {
 // API: Отдать статический файл (постер/субтитры)
 app.get(/^\/api\/static\/(.+)$/, (req, res) => {
     const filename = req.params[0];
-    const filePath = path.join(MOVIES_DIR, filename);
-    if (!filePath.startsWith(MOVIES_DIR)) return res.status(403).send('Forbidden');
+    const filePath = safePath(filename);
+    if (!filePath) return res.status(403).send('Forbidden');
     if (fs.existsSync(filePath)) {
         res.sendFile(filePath);
     } else {
@@ -250,15 +316,35 @@ app.get(/^\/api\/static\/(.+)$/, (req, res) => {
     }
 });
 
-// API: Сохранить прогресс просмотра
-app.post('/api/progress', (req, res) => {
-    const { filename, time, duration } = req.body;
+// API: Свежая точка просмотра одного файла
+app.get('/api/progress', (req, res) => {
+    const { filename } = req.query;
     if (!filename) return res.status(400).json({ error: 'Filename required' });
-    
+    res.json(getProgress()[filename] || { time: 0, duration: 0 });
+});
+
+// API: Сохранить прогресс просмотра
+// ageMs (необязательно) — сколько точка пролежала у клиента без связи. Возраст, а не
+// время клиента: часы на телефоне и сервере могут расходиться.
+app.post('/api/progress', (req, res) => {
+    const { filename, time, duration, ageMs } = req.body || {};
+    if (!filename || typeof filename !== 'string') return res.status(400).json({ error: 'Filename required' });
+    if (!Number.isFinite(time) || !Number.isFinite(duration)) {
+        return res.status(400).json({ error: 'time and duration must be numbers' });
+    }
+
+    const updatedAt = Date.now() - (Number.isFinite(ageMs) ? Math.max(0, ageMs) : 0);
     const db = getProgress();
-    db[filename] = { time, duration };
+    const current = db[filename];
+    if (current?.updatedAt > updatedAt) {
+        // пока клиент был офлайн, с другого устройства посмотрели дальше
+        return res.json({ success: true, stale: true, progress: current });
+    }
+    const progress = { time, duration, updatedAt };
+    db[filename] = progress;
     saveProgress(db);
-    res.json({ success: true });
+    io.emit('progress_updated', { filename, progress });
+    res.json({ success: true, progress });
 });
 
 // API: Поиск по YouTube
@@ -267,7 +353,7 @@ app.get('/api/youtube/search', (req, res) => {
     if (!q) return res.status(400).json({ error: 'Query required' });
 
     // Use yt-dlp to search (top 20 results)
-    exec(`yt-dlp "ytsearch20:${q.replace(/"/g, '')}" --dump-json --flat-playlist`, { maxBuffer: 1024 * 1024 * 10 }, (err, stdout, stderr) => {
+    execFile(YTDLP, [`ytsearch20:${String(q)}`, '--dump-json', '--flat-playlist'], { maxBuffer: 1024 * 1024 * 10 }, (err, stdout, stderr) => {
         if (err && stdout.trim() === '') {
             console.error(stderr);
             return res.status(500).json({ error: 'Search failed' });
@@ -283,38 +369,42 @@ app.get('/api/youtube/search', (req, res) => {
 
 // API: Получить видеопоток (Streaming)
 app.get(/^\/api\/stream\/(.+)$/, (req, res) => {
-    const filename = req.params[0];
-    const filePath = path.join(MOVIES_DIR, filename);
-    if (!filePath.startsWith(MOVIES_DIR)) return res.status(403).send('Forbidden');
+    const filePath = safePath(req.params[0]);
+    if (!filePath) return res.status(403).send('Forbidden');
 
-    if (!fs.existsSync(filePath)) return res.status(404).send('File not found');
+    let stat;
+    try { stat = fs.statSync(filePath); } catch { return res.status(404).send('File not found'); }
+    if (!stat.isFile()) return res.status(404).send('File not found');
 
-    const stat = fs.statSync(filePath);
     const fileSize = stat.size;
-    const range = req.headers.range;
+    const range = parseRange(req.headers.range, fileSize);
+    const contentType = { '.mkv': 'video/x-matroska', '.webm': 'video/webm' }[path.extname(filePath).toLowerCase()] || 'video/mp4';
 
-    if (range) {
-        const parts = range.replace(/bytes=/, "").split("-");
-        const start = parseInt(parts[0], 10);
-        const end = parts[1] ? parseInt(parts[1], 10) : fileSize - 1;
-        const chunksize = (end - start) + 1;
-        const file = fs.createReadStream(filePath, { start, end });
-        const head = {
-            'Content-Range': `bytes ${start}-${end}/${fileSize}`,
-            'Accept-Ranges': 'bytes',
-            'Content-Length': chunksize,
-            'Content-Type': 'video/mp4',
-        };
-        res.writeHead(206, head);
-        file.pipe(res);
-    } else {
-        const head = {
-            'Content-Length': fileSize,
-            'Content-Type': 'video/mp4',
-        };
-        res.writeHead(200, head);
-        fs.createReadStream(filePath).pipe(res);
+    if (range === 'invalid') {
+        res.writeHead(416, { 'Content-Range': `bytes */${fileSize}` });
+        return res.end();
     }
+
+    let file;
+    if (range) {
+        res.writeHead(206, {
+            'Content-Range': `bytes ${range.start}-${range.end}/${fileSize}`,
+            'Accept-Ranges': 'bytes',
+            'Content-Length': range.end - range.start + 1,
+            'Content-Type': contentType,
+        });
+        file = fs.createReadStream(filePath, { start: range.start, end: range.end });
+    } else {
+        res.writeHead(200, {
+            'Accept-Ranges': 'bytes',
+            'Content-Length': fileSize,
+            'Content-Type': contentType,
+        });
+        file = fs.createReadStream(filePath);
+    }
+    file.on('error', () => res.destroy());
+    res.on('close', () => file.destroy());
+    file.pipe(res);
 });
 
 // API: Стриминг файла прямо из торрента, не дожидаясь полной докачки.
@@ -328,31 +418,33 @@ app.get('/api/torrent/stream/:infoHash/:fileIndex', (req, res) => {
     if (!file) return res.status(404).send('File not found');
 
     const fileSize = file.length;
-    const range = req.headers.range;
+    const range = parseRange(req.headers.range, fileSize);
+    if (range === 'invalid') {
+        res.writeHead(416, { 'Content-Range': `bytes */${fileSize}` });
+        return res.end();
+    }
 
     let stream;
     if (range) {
-        const parts = range.replace(/bytes=/, "").split("-");
-        const start = parseInt(parts[0], 10);
-        const end = parts[1] ? parseInt(parts[1], 10) : fileSize - 1;
-        const chunksize = (end - start) + 1;
         res.writeHead(206, {
-            'Content-Range': `bytes ${start}-${end}/${fileSize}`,
+            'Content-Range': `bytes ${range.start}-${range.end}/${fileSize}`,
             'Accept-Ranges': 'bytes',
-            'Content-Length': chunksize,
+            'Content-Length': range.end - range.start + 1,
             'Content-Type': 'video/mp4',
         });
-        stream = file.createReadStream({ start, end });
+        stream = file.createReadStream({ start: range.start, end: range.end });
     } else {
         res.writeHead(200, {
+            'Accept-Ranges': 'bytes',
             'Content-Length': fileSize,
             'Content-Type': 'video/mp4',
         });
         stream = file.createReadStream();
     }
 
-    stream.pipe(res);
+    stream.on('error', () => res.destroy());
     res.on('close', () => stream.destroy());
+    stream.pipe(res);
 });
 
 // API: Скачать видео
@@ -368,28 +460,29 @@ app.post('/api/download', (req, res) => {
 
     if (targetUrls.length === 0) return res.status(400).json({ error: 'URL(s) required' });
 
-    const ytdlp = process.platform === 'win32' ? 'C:\\Users\\User\\miniconda3\\envs\\mistral-finetune\\Scripts\\yt-dlp.exe' : 'yt-dlp';
-    
+    if (!targetUrls.every(isHttpUrl)) return res.status(400).json({ error: 'Only http(s) URLs allowed' });
+    if (format_id && !/^[\w.+\-\/\[\]<>=*]+$/.test(String(format_id))) return res.status(400).json({ error: 'Invalid format_id' });
+
     // Проверяем, это плейлист или одиночное видео
     const isPlaylist = targetUrls[0] && targetUrls[0].includes('list=');
     const outTmpl = isPlaylist ? '%(playlist_title)s/%(playlist_index)s - %(title)s.%(ext)s' : '%(title)s.%(ext)s';
     const outputTemplate = path.join(MOVIES_DIR, outTmpl);
     
-    const baseFlags = `--write-info-json --write-thumbnail --write-subs --sub-langs ru,en,uk --ignore-errors`;
+    const baseFlags = ['--newline', '--write-info-json', '--write-thumbnail', '--write-subs', '--sub-langs', 'ru,en,uk', '--ignore-errors'];
     
-    const urlsString = targetUrls.map(u => `"${u}"`).join(' ');
-    
-    let command = '';
+    let args = null;
     if (type === 'best' || !type) {
-        command = `${ytdlp} ${baseFlags} -f "bestvideo+bestaudio/best" --merge-output-format mkv -o "${outputTemplate}" ${urlsString}`;
+        args = [...baseFlags, '-f', 'bestvideo+bestaudio/best', '--merge-output-format', 'mkv', '-o', outputTemplate];
     } else if (type === 'audio') {
-        command = `${ytdlp} ${baseFlags} -x --audio-format mp3 -o "${outputTemplate}" ${urlsString}`;
+        args = [...baseFlags, '-x', '--audio-format', 'mp3', '-o', outputTemplate];
     } else if (format_id) {
-        command = `${ytdlp} ${baseFlags} -f "${format_id}+bestaudio/best" --merge-output-format mkv -o "${outputTemplate}" ${urlsString}`;
+        args = [...baseFlags, '-f', `${format_id}+bestaudio/best`, '--merge-output-format', 'mkv', '-o', outputTemplate];
     }
+    if (!args) return res.status(400).json({ error: 'Invalid download type' });
+    args.push('--', ...targetUrls);
 
     const downloadId = Date.now().toString();
-    const dlProcess = exec(command, { maxBuffer: 1024 * 1024 * 100 }, (error, stdout, stderr) => {
+    const dlProcess = execFile(YTDLP, args, { maxBuffer: 1024 * 1024 * 100 }, (error, stdout, stderr) => {
         delete activeDownloads[downloadId];
         broadcastDownloads();
         broadcastMovies(); // Notify frontend to reload grid!
@@ -400,7 +493,7 @@ app.post('/api/download', (req, res) => {
     dlProcess.stdout.on('data', (data) => {
         const text = data.toString();
         // Parse: [download]  45.0% of ~10.00MiB at 1.00MiB/s
-        const match = text.match(/\\[download\\]\\s+([\\d.]+)%\\s+.*at\\s+([\\w./]+)/);
+        const match = text.match(/\[download\]\s+([\d.]+)%\s+.*at\s+([\w./]+)/);
         if (match && activeDownloads[downloadId]) {
             activeDownloads[downloadId].progress = `${match[1]}%`;
             activeDownloads[downloadId].speed = match[2];
@@ -428,8 +521,8 @@ app.delete(/^\/api\/movies\/(.+)$/, (req, res) => {
     const filename = req.params[0];
     if (!filename) return res.status(400).json({ error: 'Filename required' });
     
-    const targetPath = path.join(MOVIES_DIR, filename);
-    if (!targetPath.startsWith(MOVIES_DIR)) return res.status(403).send('Forbidden');
+    const targetPath = safePath(filename);
+    if (!targetPath || targetPath === MOVIES_DIR) return res.status(403).send('Forbidden');
 
     if (fs.existsSync(targetPath)) {
         const stats = fs.statSync(targetPath);
@@ -440,9 +533,8 @@ app.delete(/^\/api\/movies\/(.+)$/, (req, res) => {
         }
     }
 
-    const baseName = filename.substring(0, filename.lastIndexOf('.'));
     const dirPath = path.dirname(targetPath);
-    const baseNameOnly = path.basename(baseName);
+    const baseNameOnly = path.basename(targetPath, path.extname(targetPath));
     
     const filesToDelete = [
         targetPath,
@@ -478,7 +570,7 @@ app.get('/api/downloads', (req, res) => {
 app.post('/api/download/cancel', (req, res) => {
     const { downloadId } = req.body;
     if (activeDownloads[downloadId]) {
-        activeDownloads[downloadId].process.kill();
+        killProcess(activeDownloads[downloadId].process);
         delete activeDownloads[downloadId];
         broadcastDownloads();
         return res.json({ success: true });
@@ -491,12 +583,10 @@ app.post('/api/info', (req, res) => {
     const { url } = req.body;
     if (!url) return res.status(400).json({ error: 'URL required' });
 
-    const ytdlp = process.platform === 'win32' ? 'C:\\Users\\User\\miniconda3\\envs\\mistral-finetune\\Scripts\\yt-dlp.exe' : 'yt-dlp';
-    
-    // Используем -I 1:1 чтобы парсер не завис на огромных плейлистах, а взял только первое видео
-    const command = `${ytdlp} -j -I 1:1 "${url}"`;
+    if (!isHttpUrl(url)) return res.status(400).json({ error: 'Only http(s) URLs allowed' });
 
-    exec(command, { maxBuffer: 1024 * 1024 * 10 }, (error, stdout, stderr) => {
+    // Используем -I 1:1 чтобы парсер не завис на огромных плейлистах, а взял только первое видео
+    execFile(YTDLP, ['-j', '-I', '1:1', '--', url.trim()], { maxBuffer: 1024 * 1024 * 10 }, (error, stdout, stderr) => {
         if (error && stdout.trim() === '') return res.status(500).json({ error: 'Failed to fetch info' });
         try {
             const info = JSON.parse(stdout.trim());
@@ -753,8 +843,9 @@ app.get('/api/anime/details/:id', async (req, res) => {
 // полного скачивания, и для мгновенного просмотра — оба должны попадать в одно
 // и то же место библиотеки.
 function prepareAnimeFolder(title, posterUrl, synopsis) {
-    const folderName = title.replace(/[/\\?%*:|"<>]/g, '').trim();
-    const targetDir = path.join(MOVIES_DIR, folderName);
+    const folderName = String(title).replace(/[/\\?%*:|"<>]/g, '').replace(/^\.+/, '').trim();
+    const targetDir = folderName ? safePath(folderName) : null;
+    if (!targetDir || targetDir === MOVIES_DIR) throw new Error('Invalid title');
 
     if (!fs.existsSync(targetDir)) fs.mkdirSync(targetDir, { recursive: true });
 
@@ -766,7 +857,7 @@ function prepareAnimeFolder(title, posterUrl, synopsis) {
     fs.writeFileSync(path.join(targetDir, 'info.json'), JSON.stringify(infoData, null, 2));
     fs.writeFileSync(path.join(MOVIES_DIR, `${folderName}.info.json`), JSON.stringify(infoData, null, 2));
 
-    if (posterUrl) {
+    if (isHttpUrl(posterUrl)) {
         axios.get(posterUrl, { responseType: 'arraybuffer' }).then(imgRes => {
             const ext = posterUrl.includes('.webp') ? 'webp' : 'jpg';
             fs.writeFileSync(path.join(targetDir, `poster.${ext}`), Buffer.from(imgRes.data));
@@ -886,8 +977,11 @@ function startAnimeMagnetDownload(magnet, targetDir, title) {
 app.post('/api/anime/torrent/open', async (req, res) => {
     const { title, posterUrl, synopsis, magnet } = req.body;
     if (!title || !magnet) return res.status(400).json({ error: 'title и magnet обязательны' });
+    if (!torrentClient) return res.status(503).json({ error: 'Torrent client not ready' });
 
-    const { targetDir } = prepareAnimeFolder(title, posterUrl, synopsis);
+    let targetDir;
+    try { ({ targetDir } = prepareAnimeFolder(title, posterUrl, synopsis)); }
+    catch { return res.status(400).json({ error: 'Invalid title' }); }
     const { downloadId, metaPromise } = startAnimeMagnetDownload(magnet, targetDir, title);
 
     const timeout = new Promise((resolve) => setTimeout(() => resolve(null), 20000));
@@ -917,9 +1011,12 @@ app.post('/api/anime/download', async (req, res) => {
     const { title, posterUrl, synopsis, episodes, magnet, quality } = req.body;
     if (!title) return res.status(400).json({ error: 'Anime title required' });
 
-    const { targetDir } = prepareAnimeFolder(title, posterUrl, synopsis);
+    let targetDir;
+    try { ({ targetDir } = prepareAnimeFolder(title, posterUrl, synopsis)); }
+    catch { return res.status(400).json({ error: 'Invalid title' }); }
 
     if (magnet) {
+        if (!torrentClient) return res.status(503).json({ error: 'Torrent client not ready' });
         const { downloadId } = startAnimeMagnetDownload(magnet, targetDir, title);
         return res.json({ status: 'started', downloadId });
     }
@@ -941,7 +1038,7 @@ app.post('/api/anime/download', async (req, res) => {
                     if (activeDownloads[downloadId]) {
                         activeDownloads[downloadId].cancelled = true;
                         if (activeDownloads[downloadId].currentProc) {
-                            try { activeDownloads[downloadId].currentProc.kill(); } catch (e) {}
+                            try { killProcess(activeDownloads[downloadId].currentProc); } catch (e) {}
                         }
                     }
                 }
@@ -964,11 +1061,10 @@ app.post('/api/anime/download', async (req, res) => {
                 activeDownloads[downloadId].title = `${title} - Серия ${epNumStr} (${i + 1}/${total})`;
                 broadcastDownloads();
 
-                await new Promise((resolve) => {
-                    const ytdlp = process.platform === 'win32' ? 'C:\\Users\\User\\miniconda3\\envs\\mistral-finetune\\Scripts\\yt-dlp.exe' : 'yt-dlp';
-                    const cmd = `${ytdlp} -o "${epOutPath}" "${streamUrl}" --no-playlist`;
+                if (!isHttpUrl(streamUrl)) continue;
 
-                    const proc = exec(cmd, { maxBuffer: 1024 * 1024 * 50 }, (err) => {
+                await new Promise((resolve) => {
+                    const proc = execFile(YTDLP, ['-o', epOutPath, '--no-playlist', '--', streamUrl], { maxBuffer: 1024 * 1024 * 50 }, (err) => {
                         resolve();
                     });
 
@@ -1015,6 +1111,8 @@ app.get('/api/catalog', async (req, res) => {
 // API: Скачивание торрента
 app.post('/api/torrent', (req, res) => {
     const { hash, title, cover, synopsis } = req.body;
+    if (!torrentClient) return res.status(503).json({ error: 'Torrent client not ready' });
+    if (!/^[a-fA-F0-9]{40}$/.test(String(hash))) return res.status(400).json({ error: 'Invalid hash' });
     const magnetURI = `magnet:?xt=urn:btih:${hash}&tr=udp://open.demonii.com:1337/announce&tr=udp://tracker.openbittorrent.com:80&tr=udp://tracker.coppersurfer.tk:6969&tr=udp://glotorrents.pw:6969/announce`;
     
     if (activeDownloads[hash]) return res.json({status: 'already_downloading'});
@@ -1035,7 +1133,7 @@ app.post('/api/torrent', (req, res) => {
                     uploader: 'Фильмы (Torrents)'
                 }));
 
-                axios.get(cover, { responseType: 'arraybuffer' }).then(response => {
+                if (isHttpUrl(cover)) axios.get(cover, { responseType: 'arraybuffer' }).then(response => {
                     fs.writeFileSync(posterPath, Buffer.from(response.data, 'binary'));
                 }).catch(()=>{});
             }
@@ -1100,17 +1198,15 @@ app.post('/api/cast', (req, res) => {
     if (action === 'play' && filename) {
         if (currentMpvProcess) currentMpvProcess.kill();
 
-        const filePath = path.join(MOVIES_DIR, filename);
+        const filePath = safePath(filename);
+        if (!filePath) return res.status(403).json({ error: 'Forbidden' });
         if (!fs.existsSync(filePath)) return res.status(404).json({ error: 'File not found' });
 
-        const command = process.platform === 'win32' 
-            ? `start "" mpv --fs "${filePath}"` 
-            : `mpv --fs "${filePath}"`;
-
-        currentMpvProcess = exec(command, (error) => {
-            if (error) console.error(`MPV error: ${error.message}`);
-            currentMpvProcess = null;
+        const proc = execFile('mpv', ['--fs', '--', filePath], (error) => {
+            if (error && !error.killed) console.error(`MPV error: ${error.message}`);
+            if (currentMpvProcess === proc) currentMpvProcess = null;
         });
+        currentMpvProcess = proc;
 
         return res.json({ success: true, message: 'Playing on server' });
     }
